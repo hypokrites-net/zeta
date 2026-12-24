@@ -851,7 +851,7 @@ fn names_that_windows_shortens_are_still_batch_files_and_cmd() {
     assert_eq!(line("C:/x/other.exe").1, r#""C:/x/tool" "a&b""#);
 }
 
-// T2060: a launcher can leave handles in the startup block that are not valid.
+// A launcher can leave handles in the startup block that are not valid.
 #[test]
 fn an_invalid_inherited_handle_is_a_closed_descriptor() {
     use windows_sys::Win32::{
@@ -1485,7 +1485,7 @@ impl JobBackend for Child {
         self.pid
     }
     fn signal(&self, sig: i32) -> io::Result<()> {
-        // A registered zeta or Liminal process runs its trap or default action; others
+        // A process registered with liminal-net, such as zeta, runs its trap or default action; others
         // keep the Windows mapping. CONT has no effect on Windows and is not sent.
         let result = if !matches!(sig, 0 | 18)
             && !(sig == 9 && self.wait_for_pty_job)
@@ -1602,8 +1602,7 @@ pub(crate) enum SignalCapability {
     Probe,
     /// HUP, KILL and TERM: end the job object, or the process when it has
     /// none, with exit status 128 + signal. A program that is neither zeta
-    /// nor a Liminal target cannot take HUP, so it ends as on TERM (the
-    /// owner's decision for T995: HUP falls back like TERM).
+    /// registered with liminal-net cannot take HUP, so it ends as on TERM.
     Terminate,
     /// INT and QUIT: CTRL_BREAK_EVENT to the console process group the shell
     /// launched. CTRL_C_EVENT cannot target a group.

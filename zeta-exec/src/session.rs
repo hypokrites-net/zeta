@@ -1319,7 +1319,7 @@ impl Interactive {
             self.shell.pending_signals(&self.fds);
         }
         self.shell.hangup_jobs(&self.fds);
-        // With -f the fork keeps incremental writes as-is at EOF. An
+        // With -f zsh keeps incremental writes as-is at EOF. An
         // explicit fc -P still saves and compacts its history normally.
         if self.shell.options.contains_id(opt!("interactive"))
             && !self.shell.options.contains_id(opt!("norcs"))

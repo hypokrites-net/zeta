@@ -1,4 +1,4 @@
-//! Offline operator series from docs/1.0-GAPS.md. Not an automated test.
+//! Offline operator series. Not an automated test.
 //! Unit tests below cover ranking and output checks. They start no process.
 use super::runner;
 use std::{
@@ -16,8 +16,8 @@ pub(super) const WARMUPS: usize = 5;
 pub(super) const MEASURED: usize = 30;
 const CONFIRM: usize = 3;
 const PIN: &str = "a37653f18db2cc0cc05378b3d6d21d95bcd6f7de";
-const T77_COLD_US: u128 = 720_000;
-const T77_WARM_US: u128 = 70_000;
+const COMPINIT_COLD_US: u128 = 720_000;
+const COMPINIT_WARM_US: u128 = 70_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cache {
@@ -109,8 +109,8 @@ fn workloads() -> Vec<Workload> {
             cache: Cache::Cold,
             glob: false,
             fpath: true,
-            baseline_us: Some(T77_COLD_US),
-            baseline_note: "T77 Windows release single-shot 0.72 s; not a same-host median",
+            baseline_us: Some(COMPINIT_COLD_US),
+            baseline_note: "Windows release single-shot 0.72 s; not a same-host median",
             limit: Duration::from_secs(120),
         },
         Workload {
@@ -123,8 +123,8 @@ fn workloads() -> Vec<Workload> {
             cache: Cache::Warm,
             glob: false,
             fpath: true,
-            baseline_us: Some(T77_WARM_US),
-            baseline_note: "T77 Windows release single-shot 0.07 s; not a same-host median",
+            baseline_us: Some(COMPINIT_WARM_US),
+            baseline_note: "Windows release single-shot 0.07 s; not a same-host median",
             limit: Duration::from_secs(120),
         },
     ]
@@ -301,7 +301,7 @@ pub fn run() -> io::Result<bool> {
     hide.push(root.to_string_lossy().into_owned());
     let revision = command_text(root, &["rev-parse", "HEAD"]);
     let dirty = command_text(root, &["status", "--porcelain"]);
-    let fork_revision = command_text(&forks.join("zsh"), &["rev-parse", "HEAD"]);
+    let zsh_revision = command_text(&forks.join("zsh"), &["rev-parse", "HEAD"]);
     let host = host_notes();
     let rustc = tool_version("rustc");
     let cargo = tool_version("cargo");
@@ -316,7 +316,7 @@ pub fn run() -> io::Result<bool> {
     let completion = completion_pin(zsh.as_ref().map(|p| p.as_os_str()));
     let fpath = stage_fpath(&forks, staged.path(), completion)?;
     hide.push(staged.path().to_string_lossy().into_owned());
-    let glob_root = env::temp_dir().join("zeta-t384-glob");
+    let glob_root = env::temp_dir().join("zeta-bench-glob");
     if glob_root.exists() {
         fs::remove_dir_all(&glob_root)?;
     }
@@ -374,7 +374,7 @@ pub fn run() -> io::Result<bool> {
         &Report {
             revision: &revision,
             dirty: &dirty,
-            fork_revision: &fork_revision,
+            zsh_revision: &zsh_revision,
             completion,
             host: &host,
             rustc: &rustc,
@@ -516,7 +516,7 @@ fn find_zsh() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         // Return an absolute path: the series later spawns zsh under a
-        // reduced PATH, where a bare "zsh" may not resolve (T506).
+        // reduced PATH, where a bare "zsh" may not resolve.
         let zsh = search_path(&env::var_os("PATH")?, "zsh")?;
         Command::new(&zsh)
             .arg("--version")
@@ -570,8 +570,8 @@ fn search_path_returns_an_absolute_zsh() {
     );
 }
 
-// The fork's newer compinit and compdump use substitutions that zsh 5.9
-// rejects. Use the same compatible completion scripts in both shells.
+// The newer compinit and compdump of zsh's development version use
+// substitutions that zsh 5.9 rejects. Use the same compatible completion scripts in both shells.
 pub(super) const ZSH_59: &str = "73d317384c9225e46d66444f93b46f0fbe7084ef";
 
 pub(super) fn completion_pin(zsh: Option<&OsStr>) -> &'static str {
@@ -1173,7 +1173,7 @@ fn opt_peak(values: &[u64]) -> (Option<u64>, Option<u64>) {
 struct Report<'a> {
     revision: &'a str,
     dirty: &'a str,
-    fork_revision: &'a str,
+    zsh_revision: &'a str,
     completion: &'a str,
     host: &'a str,
     rustc: &'a str,
@@ -1188,7 +1188,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     let Report {
         revision,
         dirty,
-        fork_revision,
+        zsh_revision,
         completion,
         host,
         rustc,
@@ -1216,7 +1216,9 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     let ranked = rank(&candidates);
     let mut text = String::new();
     text.push_str("# Zeta 1.0 offline benchmarks\n\n");
-    text.push_str("T384. Operator series from the performance proposal in [1.0-GAPS.md](1.0-GAPS.md). This file records measurements. It does not change shell behavior.\n\n");
+    text.push_str(
+        "Operator series. This file records measurements. It does not change shell behavior.\n\n",
+    );
     text.push_str("## Revision, host and command\n\n");
     text.push_str(&format!("- Zeta revision: `{revision}`\n"));
     let worktree = if dirty.is_empty() {
@@ -1228,7 +1230,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     };
     text.push_str(&format!("- Worktree: {worktree}\n"));
     text.push_str(&format!(
-        "- Fork checkout: `{fork_revision}` (function bodies from `{PIN}`, compinit/compdump/compaudit from `{completion}`)\n"
+        "- zsh checkout: `{zsh_revision}` (function bodies from `{PIN}`, compinit/compdump/compaudit from `{completion}`)\n"
     ));
     text.push_str("- Optimization: ");
     text.push_str(release_note(include_str!("../../Cargo.toml")));
@@ -1340,7 +1342,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         }
     }
     text.push_str("\n## Reproducible regressions\n\n");
-    text.push_str("A regression is a comparable series (30 matched samples, no mismatch) whose median wall time is more than 25% above the named zeta baseline, confirmed by three medians. The 25% band is the same allowance keybench uses against its stored gates. There is no earlier same-host median series in the tree. The only numeric zeta baselines are the T77 single-shot compinit figures.\n\n");
+    text.push_str("A regression is a comparable series (30 matched samples, no mismatch) whose median wall time is more than 25% above the named zeta baseline, confirmed by three medians. The 25% band is the same allowance keybench uses against its stored gates. There is no earlier same-host median series in the tree. The only numeric zeta baselines are the single-shot compinit figures.\n\n");
     if ranked.is_empty() {
         text.push_str("None confirmed.\n");
         for row in rows {
@@ -1443,10 +1445,10 @@ mod tests {
         assert!(!slower_than_baseline(125, 100));
         assert!(slower_than_baseline(126, 100));
         assert!(!slower_than_baseline(100, 100));
-        assert!(!slower_than_baseline(T77_WARM_US, T77_WARM_US));
+        assert!(!slower_than_baseline(COMPINIT_WARM_US, COMPINIT_WARM_US));
         assert!(slower_than_baseline(
-            T77_WARM_US + T77_WARM_US / 4 + 1,
-            T77_WARM_US
+            COMPINIT_WARM_US + COMPINIT_WARM_US / 4 + 1,
+            COMPINIT_WARM_US
         ));
     }
 
@@ -1513,8 +1515,8 @@ mod tests {
         assert!(specs[4].dump);
         assert_eq!(specs[4].cache, Cache::Cold);
         assert_eq!(specs[5].cache, Cache::Warm);
-        assert_eq!(specs[4].baseline_us, Some(T77_COLD_US));
-        assert_eq!(specs[5].baseline_us, Some(T77_WARM_US));
+        assert_eq!(specs[4].baseline_us, Some(COMPINIT_COLD_US));
+        assert_eq!(specs[5].baseline_us, Some(COMPINIT_WARM_US));
     }
 
     #[test]
@@ -1552,7 +1554,7 @@ mod tests {
             &Report {
                 revision: "rev",
                 dirty: "",
-                fork_revision: "fork",
+                zsh_revision: "zsh",
                 completion: PIN,
                 host: "CPU=x\n",
                 rustc: "rustc",

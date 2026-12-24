@@ -725,10 +725,10 @@ fn time_transcripts() {
                 "shell\nchildren\n{ print a; }\n",
             ),
             (
-                r##"TIMEFMT=%J; time definitely_missing_t1682"##,
+                r##"TIMEFMT=%J; time definitely_missing_command"##,
                 127,
                 "",
-                "zsh:1: command not found: definitely_missing_t1682\ndefinitely_missing_t1682\n",
+                "zsh:1: command not found: definitely_missing_command\ndefinitely_missing_command\n",
             ),
             (r##"TIMEFMT=%J; time ( : ); :"##, 0, "", "( :; )\n"),
             (r##"TIMEFMT=%J; REPORTTIME=0; ( : ); :"##, 0, "", "\n"),

@@ -2071,7 +2071,7 @@ fn refresh_only_writes_changed_cells_and_places_wide_cursor() {
     assert_eq!(right.at, (0, 1));
 }
 
-// Run the fork's actual keystrokes and expected BUFFER/CURSOR/BEEP records.
+// Run zsh's actual keystrokes and expected BUFFER/CURSOR/BEEP records.
 // zpty_run evaluates setup in the session. Each zletest argument is a burst,
 // with a key timeout between bursts, as in the upstream comptest driver.
 fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
@@ -2100,7 +2100,7 @@ fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
             .map_or(0, |i| i + 1);
         let mut expected = Vec::new();
         for line in &lines[end + 1..] {
-            // `*>` lines are patterns; the fork's `[ ]` only quotes a space.
+            // `*>` lines are patterns; zsh's `[ ]` only quotes a space.
             if let Some(v) = line.strip_prefix('>') {
                 expected.push(v.to_owned());
             } else if let Some(v) = line.strip_prefix("*>") {
@@ -2424,8 +2424,8 @@ fn first_paint_precedes_standby_preparation() {
         on_paint: Some(Box::new(move || painted.store(true, Ordering::Release))),
         ..Default::default()
     };
-    // Nothing is typed ahead at the first prompt, so it is painted (T503
-    // skips the paint while keys are pending). With all keys queued up front
+    // Nothing is typed ahead at the first prompt, so it is painted (the
+    // editor skips the paint while keys are pending). With all keys queued up front
     // the preparation thread raced the paint of the accepted line.
     t.events.push_back(Input::Timeout);
     t.keys(b":\r:\r\x04");

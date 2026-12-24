@@ -1,4 +1,4 @@
-//! Snapshots from zsh 5.9.3 of what T1815 changed: quotes in subscripts,
+//! Snapshots from zsh 5.9.3 of quotes in subscripts,
 //! parameters in `:s`, assignments that end the command list, EXIT traps after
 //! an error, results that cannot be stored, messages of a script on standard
 //! input, and messages of expressions.
@@ -38,7 +38,7 @@ fn main() {
     let oracle = env::var_os("ZETA_ORACLE_ZSH").expect("set ZETA_ORACLE_ZSH");
     let version = Command::new(&oracle).arg("--version").output().unwrap();
     assert!(version.status.success() && version.stdout.starts_with(b"zsh 5.9.3 "));
-    let root = env::temp_dir().join(format!("zeta-t1815-{}", std::process::id()));
+    let root = env::temp_dir().join(format!("zeta-snapshots-{}", std::process::id()));
     let mut found = Vec::new();
     let mut total = 0;
     for (cases, input) in [

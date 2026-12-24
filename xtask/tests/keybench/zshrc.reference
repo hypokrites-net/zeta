@@ -81,7 +81,7 @@ if [[ -r $ZETA_PLUGIN_DIR/zsh-history-substring-search/zsh-history-substring-sea
   bindkey '^[OB' history-substring-search-down
 fi
 
-# Powerline prompt (the fork, not pip-installed), only when it actually
+# Powerline prompt (a checkout, not pip-installed), only when it actually
 # renders; otherwise the vcs_info prompt above stays. Its scripts start
 # with "#!/usr/bin/env python", which many systems lack, so call them
 # through python3 with small functions. A Windows App Execution Alias

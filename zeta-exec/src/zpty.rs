@@ -937,7 +937,7 @@ impl Session {
 /// pattern source makes that certain; `None` means test after every byte.
 /// Rematching the whole buffer per byte made `zpty -r -m` quadratic, and a
 /// driver that fell behind its pty raced the child's cooked-mode window
-/// between commands, where a typed-ahead ^Z became SIGTSTP (T503).
+/// between commands, where a typed-ahead ^Z became SIGTSTP.
 pub(crate) fn final_literal(source: &[u8]) -> Option<u8> {
     let mut body = source;
     while let Some(rest) = body.strip_suffix(b"*") {

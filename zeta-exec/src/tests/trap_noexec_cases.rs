@@ -1,23 +1,23 @@
-// T2000 snapshots recorded with zsh 5.9.3.
+// Snapshots of traps and NO_EXEC, recorded with zsh 5.9.3.
 
 #[rustfmt::skip]
-const T2000: &[(&[Case], Input)] = &[
-    (T2000_EXIT_FILE, Input::File),
-    (T2000_EXIT_COMMAND, Input::String),
-    (T2000_EXIT_STDIN, Input::Stdin),
-    (T2000_EVAL_FILE, Input::File),
-    (T2000_EVAL_COMMAND, Input::String),
-    (T2000_EVAL_STDIN, Input::Stdin),
-    (T2000_SUBSTITUTION_FILE, Input::File),
-    (T2000_SUBSTITUTION_COMMAND, Input::String),
-    (T2000_SUBSTITUTION_STDIN, Input::Stdin),
-    (T2000_NOEXEC_FILE, Input::File),
-    (T2000_NOEXEC_COMMAND, Input::String),
-    (T2000_NOEXEC_STDIN, Input::Stdin),
+const TRAPS_AND_NOEXEC: &[(&[Case], Input)] = &[
+    (EXIT_FILE, Input::File),
+    (EXIT_COMMAND, Input::String),
+    (EXIT_STDIN, Input::Stdin),
+    (EVAL_FILE, Input::File),
+    (EVAL_COMMAND, Input::String),
+    (EVAL_STDIN, Input::Stdin),
+    (SUBSTITUTION_FILE, Input::File),
+    (SUBSTITUTION_COMMAND, Input::String),
+    (SUBSTITUTION_STDIN, Input::Stdin),
+    (NOEXEC_FILE, Input::File),
+    (NOEXEC_COMMAND, Input::String),
+    (NOEXEC_STDIN, Input::Stdin),
 ];
 
 #[rustfmt::skip]
-const T2000_EXIT_FILE: &[Case] = &[
+const EXIT_FILE: &[Case] = &[
     ("TRAPEXIT() { echo exit:$?; return 0 }\n:\n", 0, "exit:0\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 0 }\nreturn 5\n", 5, "exit:5\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 0 }\nf() { TRAPEXIT() { echo local:$?; return 5 }; false }; f; echo final:$?\n", 5, "local:1\nexit:5\n", ""),
@@ -33,7 +33,7 @@ const T2000_EXIT_FILE: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_EXIT_COMMAND: &[Case] = &[
+const EXIT_COMMAND: &[Case] = &[
     ("TRAPEXIT() { echo exit:$?; return 0 }\nfalse\n", 1, "exit:1\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 0 }\nexit 6\n", 6, "exit:6\n", ""),
     ("f() { TRAPEXIT() { echo local:$?; return 0 }; return 3 }\n{ f; echo bad } always { echo try:$TRY_BLOCK_ERROR:$?; TRY_BLOCK_ERROR=0 }; echo final:$?\n", 0, "local:3\nbad\ntry:0:0\nfinal:0\n", ""),
@@ -46,7 +46,7 @@ const T2000_EXIT_COMMAND: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_EXIT_STDIN: &[Case] = &[
+const EXIT_STDIN: &[Case] = &[
     ("TRAPEXIT() { echo exit:$?; return 0 }\n(exit 4)\n", 4, "exit:4\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 0 }\nfalse; exit\n", 1, "exit:1\n", ""),
     ("f() { TRAPEXIT() { echo local:$?; return 0 }; return 3 }\nf; echo final:$?\n", 0, "local:3\nfinal:3\n", ""),
@@ -64,18 +64,18 @@ const T2000_EXIT_STDIN: &[Case] = &[
 // These scripts rely on the subshell and parent sharing the value of $$.
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_UNIX: &[(&[Case], Input)] = &[
-    (T2000_PARENT_SIGNAL_FILE, Input::File),
-    (T2000_EVAL_SUBSHELL_FILE, Input::File),
-    (T2000_PARENT_SIGNAL_COMMAND, Input::String),
-    (T2000_EVAL_SUBSHELL_COMMAND, Input::String),
-    (T2000_PARENT_SIGNAL_STDIN, Input::Stdin),
-    (T2000_EVAL_SUBSHELL_STDIN, Input::Stdin),
+const TRAPS_AND_NOEXEC_UNIX: &[(&[Case], Input)] = &[
+    (PARENT_SIGNAL_FILE, Input::File),
+    (EVAL_SUBSHELL_FILE, Input::File),
+    (PARENT_SIGNAL_COMMAND, Input::String),
+    (EVAL_SUBSHELL_COMMAND, Input::String),
+    (PARENT_SIGNAL_STDIN, Input::Stdin),
+    (EVAL_SUBSHELL_STDIN, Input::Stdin),
 ];
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_PARENT_SIGNAL_FILE: &[Case] = &[
+const PARENT_SIGNAL_FILE: &[Case] = &[
     ("TRAPUSR1() { echo trap:$? }\n(kill -USR1 $$; echo child:$?)\necho final:$?\n", 0, "child:0\ntrap:0\nfinal:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 0 }\n(kill -USR1 $$; echo child:$?)\necho final:$?\n", 0, "child:0\ntrap:0\nfinal:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n(kill -USR1 $$; echo child:$?)\necho final:$?\n", 7, "child:0\ntrap:0\n", ""),
@@ -104,7 +104,7 @@ const T2000_PARENT_SIGNAL_FILE: &[Case] = &[
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_PARENT_SIGNAL_COMMAND: &[Case] = &[
+const PARENT_SIGNAL_COMMAND: &[Case] = &[
     ("TRAPUSR1() { echo trap:$? }\n(kill -USR1 $$; exit 4)\necho final:$?\n", 0, "trap:4\nfinal:4\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 0 }\n(kill -USR1 $$; exit 4)\necho final:$?\n", 0, "trap:4\nfinal:4\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n(kill -USR1 $$; exit 4)\necho final:$?\n", 7, "trap:4\n", ""),
@@ -133,7 +133,7 @@ const T2000_PARENT_SIGNAL_COMMAND: &[Case] = &[
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_PARENT_SIGNAL_STDIN: &[Case] = &[
+const PARENT_SIGNAL_STDIN: &[Case] = &[
     ("TRAPUSR1() { echo trap:$? }\n((1)); ( (kill -USR1 $$); echo child:$? )\necho final:$?\n", 0, "child:0\ntrap:0\nfinal:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 0 }\n((1)); ( (kill -USR1 $$); echo child:$? )\necho final:$?\n", 0, "child:0\ntrap:0\nfinal:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n((1)); ( (kill -USR1 $$); echo child:$? )\necho final:$?\n", 7, "child:0\ntrap:0\n", ""),
@@ -161,7 +161,7 @@ const T2000_PARENT_SIGNAL_STDIN: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_EVAL_FILE: &[Case] = &[
+const EVAL_FILE: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\neval 'kill -USR1 $$; echo eval-bad'; echo final:$?\n", 1, "trap:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n{ eval 'kill -USR1 $$; echo eval-bad'; echo inner-bad } always { echo try:$TRY_BLOCK_ERROR:$?; TRY_BLOCK_ERROR=0 }; echo final:$?\n", 1, "trap:0\ntry:0:1\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\nsetopt continueonerror\neval 'eval '\"'\"'kill -USR1 $$'\"'\"'; echo eval-bad'\necho final:$?\n", 0, "trap:0\nfinal:1\n", ""),
@@ -174,7 +174,7 @@ const T2000_EVAL_FILE: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_EVAL_COMMAND: &[Case] = &[
+const EVAL_COMMAND: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\nsetopt continueonerror\neval 'kill -USR1 $$; echo eval-bad'\necho final:$?\n", 1, "trap:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\nf() { eval 'eval '\"'\"'kill -USR1 $$'\"'\"'; echo eval-bad'; echo inner-bad }; f; echo final:$?\n", 0, "trap:0\nfinal:1\n", ""),
     ("TRAPTERM() { echo trap:$?; return 7 }\nsetopt continueonerror\neval 'kill -TERM $$; echo eval-bad'\necho final:$?\n", 1, "trap:0\n", ""),
@@ -184,7 +184,7 @@ const T2000_EVAL_COMMAND: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_EVAL_STDIN: &[Case] = &[
+const EVAL_STDIN: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\nf() { eval 'kill -USR1 $$; echo eval-bad'; echo inner-bad }; f; echo final:$?\n", 0, "trap:0\nfinal:1\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\neval 'eval '\"'\"'kill -USR1 $$'\"'\"'; echo eval-bad'; echo final:$?\n", 1, "trap:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n{ eval 'eval '\"'\"'kill -USR1 $$'\"'\"'; echo eval-bad'; echo inner-bad } always { echo try:$TRY_BLOCK_ERROR:$?; TRY_BLOCK_ERROR=0 }; echo final:$?\n", 1, "trap:0\ntry:0:1\n", ""),
@@ -197,7 +197,7 @@ const T2000_EVAL_STDIN: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_SUBSTITUTION_FILE: &[Case] = &[
+const SUBSTITUTION_FILE: &[Case] = &[
     ("echo before\necho $(if\n:)\necho after\n", 1, "before\n", "s:3: parse error near `:'\ns:2: parse error in command substitution\n"),
     ("echo before\nfalse && echo $(if\n:)\necho after\n", 0, "before\nafter\n", ""),
     ("echo before\necho \"$(if\ntrue)\" || echo fallback\necho after\n", 1, "before\n", "s:3: parse error near `true'\ns:2: parse error in command substitution\n"),
@@ -217,7 +217,7 @@ const T2000_SUBSTITUTION_FILE: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_SUBSTITUTION_COMMAND: &[Case] = &[
+const SUBSTITUTION_COMMAND: &[Case] = &[
     ("echo before\nv=$(if\n:)\necho after\n", 1, "before\n", "zsh:3: parse error near `:'\nzsh:2: parse error in command substitution\n"),
     ("echo before\necho \"$(if\ntrue)\"\necho after\n", 1, "before\n", "zsh:3: parse error near `true'\nzsh:2: parse error in command substitution\n"),
     ("echo before\nfalse && echo \"$(if\ntrue)\"\necho after\n", 0, "before\nafter\n", ""),
@@ -237,7 +237,7 @@ const T2000_SUBSTITUTION_COMMAND: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_SUBSTITUTION_STDIN: &[Case] = &[
+const SUBSTITUTION_STDIN: &[Case] = &[
     ("echo before\necho $(if\n:) || echo fallback\necho after\n", 1, "before\n", "zsh: parse error near `:'\nzsh: parse error in command substitution\n"),
     ("echo before\nv=\"$(if\ntrue)\"\necho after\n", 1, "before\n", "zsh: parse error near `true'\nzsh: parse error in command substitution\n"),
     ("echo before\necho `if\n:`\necho after\n", 1, "before\n", "zsh: parse error near `:'\nzsh: parse error in command substitution\n"),
@@ -257,7 +257,7 @@ const T2000_SUBSTITUTION_STDIN: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_NOEXEC_FILE: &[Case] = &[
+const NOEXEC_FILE: &[Case] = &[
     ("setopt noexec\necho ${(X)y@}\n:\n", 1, "", "s:2: bad substitution\n"),
     ("setopt noexec\necho pre${(X)y@}post\n", 1, "", "s:2: bad substitution\n"),
     ("setopt noexec\n! : ${(X)y@}\n", 1, "", "s:2: bad substitution\n"),
@@ -307,7 +307,7 @@ const T2000_NOEXEC_FILE: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_NOEXEC_COMMAND: &[Case] = &[
+const NOEXEC_COMMAND: &[Case] = &[
     ("setopt noexec\necho \"${(X)y@}\"\n", 1, "", "zsh:2: bad substitution\n"),
     ("setopt noexec\necho \\${(X)y@}\n", 0, "", ""),
     ("setopt noexec\n: || : ${(X)y@}\n", 0, "", ""),
@@ -356,7 +356,7 @@ const T2000_NOEXEC_COMMAND: &[Case] = &[
 ];
 
 #[rustfmt::skip]
-const T2000_NOEXEC_STDIN: &[Case] = &[
+const NOEXEC_STDIN: &[Case] = &[
     ("setopt noexec\necho '${(X)y@}'\n", 0, "", ""),
     ("setopt noexec\n: >${(X)y@}\n", 1, "", "zsh: bad substitution\n"),
     ("setopt noexec\n: && : ${(X)y@}\n", 1, "", "zsh: bad substitution\n"),
@@ -404,10 +404,10 @@ const T2000_NOEXEC_STDIN: &[Case] = &[
     ("setopt noexec\n! . ./missing\n", 1, "", ""),
 ];
 
-// Zeta still runs the child TRAPEXIT function. See the T2000 gap.
+// Not the same yet: zeta still runs the TRAPEXIT function of the child.
 #[cfg(not(test))]
 #[rustfmt::skip]
-const T2000_NESTED_EXIT: &[Case] = &[
+const NESTED_EXIT: &[Case] = &[
     ("TRAPEXIT() { echo exit:$?; return 0 }\n(TRAPEXIT() { echo child:$?; return 9 }; false); echo final:$?\n", 0, "final:1\nexit:0\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 7 }\n(TRAPEXIT() { echo child:$?; return 9 }; false); echo final:$?\n", 7, "final:1\nexit:0\n", ""),
     ("TRAPEXIT() { echo exit:$?; return 42 }\n(TRAPEXIT() { echo child:$?; return 9 }; false); echo final:$?\n", 42, "final:1\nexit:0\n", ""),
@@ -415,7 +415,7 @@ const T2000_NESTED_EXIT: &[Case] = &[
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_EVAL_SUBSHELL_FILE: &[Case] = &[
+const EVAL_SUBSHELL_FILE: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\nf() { eval '(kill -USR1 $$); echo eval-bad'; echo inner-bad }; f; echo final:$?\n", 0, "trap:0\nfinal:7\n", ""),
     ("TRAPTERM() { echo trap:$?; return 7 }\nf() { eval '(kill -TERM $$); echo eval-bad'; echo inner-bad }; f; echo final:$?\n", 0, "trap:0\nfinal:7\n", ""),
     ("TRAPINT() { echo trap:$?; return 7 }\nf() { eval '(kill -INT $$); echo eval-bad'; echo inner-bad }; f; echo final:$?\n", 7, "trap:0\n", ""),
@@ -423,7 +423,7 @@ const T2000_EVAL_SUBSHELL_FILE: &[Case] = &[
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_EVAL_SUBSHELL_COMMAND: &[Case] = &[
+const EVAL_SUBSHELL_COMMAND: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\neval '(kill -USR1 $$); echo eval-bad'; echo final:$?\n", 7, "trap:0\n", ""),
     ("TRAPUSR1() { echo trap:$?; return 7 }\n{ eval '(kill -USR1 $$); echo eval-bad'; echo inner-bad } always { echo try:$TRY_BLOCK_ERROR:$?; TRY_BLOCK_ERROR=0 }; echo final:$?\n", 7, "trap:0\ntry:0:7\n", ""),
     ("TRAPTERM() { echo trap:$?; return 7 }\neval '(kill -TERM $$); echo eval-bad'; echo final:$?\n", 7, "trap:0\n", ""),
@@ -434,7 +434,7 @@ const T2000_EVAL_SUBSHELL_COMMAND: &[Case] = &[
 
 #[cfg(any(unix, not(test)))]
 #[rustfmt::skip]
-const T2000_EVAL_SUBSHELL_STDIN: &[Case] = &[
+const EVAL_SUBSHELL_STDIN: &[Case] = &[
     ("TRAPUSR1() { echo trap:$?; return 7 }\nsetopt continueonerror\neval '(kill -USR1 $$); echo eval-bad'\necho final:$?\n", 0, "trap:0\nfinal:7\n", ""),
     ("TRAPTERM() { echo trap:$?; return 7 }\nsetopt continueonerror\neval '(kill -TERM $$); echo eval-bad'\necho final:$?\n", 0, "trap:0\nfinal:7\n", ""),
 ];

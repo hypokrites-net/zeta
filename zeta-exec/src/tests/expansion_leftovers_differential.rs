@@ -1,5 +1,5 @@
 //! Subscripts, `(P)`, quoted empty words and the like, which the comparison
-//! tools/compare-expansions.py found (T2001). The answers are those of zsh
+//! tools/compare-expansions.py found. The answers are those of zsh
 //! 5.9.3, recorded with `zsh -fc` on Linux.
 
 use super::eval_at;

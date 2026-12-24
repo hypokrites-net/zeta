@@ -17,7 +17,7 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
-// Run this test executable as an ordinary (non-Liminal) pipeline stage.
+// Run this test executable as an ordinary pipeline stage, which is not zeta.
 // Windows releases the exclusive file handle on process death.
 #[test]
 fn stage() {

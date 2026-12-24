@@ -480,8 +480,8 @@ impl Sample {
     }
 }
 
-// Worst per key across two runs on 006628b with the relative crowded PATH trial, in microseconds.
-// Keep D44 wherever already achieved. Else allow 25% timing variation.
+// Worst per key across two runs with the relative crowded PATH trial, in microseconds.
+// LIMIT holds wherever a key kept to it. Else allow 25% timing variation.
 fn key_limit(index: usize, powerline: bool) -> Duration {
     let baseline_us = if cfg!(windows) {
         let samples = [
@@ -654,7 +654,7 @@ fn run_trials(
         for (i, (&key, t)) in KEYS.iter().zip(&worst).enumerate() {
             let limit = key_limit(i, powerline);
             println!(
-                "{:2} {:?} {:.3} ms (D44 {}, gate {:.3} ms)",
+                "{:2} {:?} {:.3} ms (goal {}, gate {:.3} ms)",
                 i + 1,
                 char::from(key),
                 t.as_secs_f64() * 1000.,

@@ -5,7 +5,7 @@ use pattern::{End, Flags, Pattern, Subject};
 
 // POSIX extended regular expressions used by [[ ... =~ ... ]].
 // Oniguruma accepts reversed intervals as possessive repetitions and
-// permits larger counts than the fork's POSIX RE_DUP_MAX.
+// permits larger counts than zsh's POSIX RE_DUP_MAX.
 fn ere_intervals(source: &[u8]) -> std::result::Result<std::borrow::Cow<'_, [u8]>, &'static str> {
     use std::borrow::Cow;
     if !source.contains(&b'{') {
@@ -79,7 +79,7 @@ fn ere_intervals(source: &[u8]) -> std::result::Result<std::borrow::Cow<'_, [u8]
     Ok(Cow::Owned(result))
 }
 
-// Translate Oniguruma's compile error codes to the fork's regerror text.
+// Translate Oniguruma's compile error codes to zsh's regerror text.
 fn ere_error(pattern: &[u8], code: i32) -> &'static str {
     match code {
         -100 => r"Unmatched \{",
@@ -117,7 +117,7 @@ impl Shell<'_> {
             EncodedBytes, EncodedChars, MatchParam, Regex, RegexOptions, Region, SearchOptions,
             Syntax, SyntaxBehavior,
         };
-        // The fork's regcomp and regexec take NUL-terminated strings.
+        // zsh's regcomp and regexec take NUL-terminated strings.
         let text = text.split(|&b| b == 0).next().unwrap();
         let pattern = pattern.split(|&b| b == 0).next().unwrap();
         let mut options =

@@ -753,7 +753,7 @@ pub(super) fn set_by_entry(name: &str) -> bool {
     matches!(name, "options" | "commands" | "functions" | "dis_functions")
 }
 
-/// Startup specials the fork creates for every shell: the running executable
+/// Startup specials zsh creates for every shell: the running executable
 /// and the terminal dimensions (integers; 0 without a terminal, the
 /// environment's numeric prefix when imported).
 pub(super) fn startup_specials(
@@ -938,7 +938,7 @@ pub(super) fn special_name(name: &str) -> bool {
         )
 }
 
-// The fork's PM_READONLY_SPECIAL parameters, including the punctuation
+// zsh's PM_READONLY_SPECIAL parameters, including the punctuation
 // aliases. A local declared with -h has ordinary parameter semantics.
 pub(super) fn readonly_special(name: &str) -> bool {
     matches!(

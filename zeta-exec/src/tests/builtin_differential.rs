@@ -487,9 +487,9 @@ const CASES: &[(&str, i32, &str, &str)] = &[
     ("f() { emulate -L sh; setopt -b; }; f", 0, "", ""),
 ];
 
-// Keep the release records intact. A01grammar expects capitalization from
-// the fork, C02cond accepts ordered string comparisons, and the fork returns
-// status 2 for let evaluation failures.
+// Keep the release records intact. A01grammar expects the capitalization
+// of zsh's development version, C02cond accepts ordered string comparisons,
+// and that version returns status 2 for let evaluation failures.
 type Observation = (i32, &'static str, &'static str);
 
 #[rustfmt::skip]

@@ -2011,7 +2011,7 @@ mod tests {
         );
     }
 
-    // Status, stdout and stderr, the way `zsh -fc` gives them on the fork build.
+    // Status, stdout and stderr, the way `zsh -fc` gives them on zsh's development version.
     fn run(script: &str) -> (i32, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let (status, stdout, stderr) = crate::tests::eval_at(script, dir.path());

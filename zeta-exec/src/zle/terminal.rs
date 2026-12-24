@@ -1,4 +1,4 @@
-//! The editor consumes a timed byte stream. Xiu can supply the same interface.
+//! The editor consumes a timed byte stream. Another program can supply the same interface.
 use std::{io, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

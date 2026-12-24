@@ -11,7 +11,7 @@ fn check(name: &str, result: &Output) -> Result<(), String> {
         && result
             .stdout
             .split(|b| *b == b'\n')
-            .any(|line| line == b"T76-PASS")
+            .any(|line| line == b"PLUGIN-PASS")
         && result.stderr.is_empty()
     {
         Ok(())
@@ -27,7 +27,7 @@ fn check(name: &str, result: &Output) -> Result<(), String> {
 fn plugin_failure_reports_no_child_output() {
     let mut result = Output {
         status: std::process::ExitStatus::default(),
-        stdout: b"private-out\nT76-PASS\n".into(),
+        stdout: b"private-out\nPLUGIN-PASS\n".into(),
         stderr: b"private-err".into(),
     };
     let message = check("fixture", &result).unwrap_err();
@@ -35,7 +35,7 @@ fn plugin_failure_reports_no_child_output() {
     assert!(!message.contains("private"));
     result.stderr.clear();
     assert!(check("fixture", &result).is_ok());
-    result.stdout = b"T76-PASS suffix".into();
+    result.stdout = b"PLUGIN-PASS suffix".into();
     assert!(check("fixture", &result).is_err());
 }
 
@@ -228,14 +228,14 @@ pub fn run() -> io::Result<bool> {
         let load = if supplied_by_rc {
             ""
         } else {
-            "source \"$T76_ENTRY\" && "
+            "source \"$PLUGIN_ENTRY\" && "
         };
         let code =
-            format!("setopt zle; zmodload zsh/zle; {load}{{ {assertion} }} && print T76-PASS");
+            format!("setopt zle; zmodload zsh/zle; {load}{{ {assertion} }} && print PLUGIN-PASS");
         cmd.env("XDG_CACHE_HOME", home.path().join("cache"))
             .env("LOCALAPPDATA", home.path().join("local"))
             .env("TERM", "xterm")
-            .env("T76_ENTRY", entry)
+            .env("PLUGIN_ENTRY", entry)
             .args([if reference.is_some() { "-ic" } else { "-fic" }, &code])
             .stdin(Stdio::null());
         let result = runner::capture(&mut cmd, None)?;

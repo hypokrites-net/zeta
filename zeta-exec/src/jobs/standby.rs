@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(bytes, b"handed\n");
     }
 
-    // T575: on Linux an editor request runs on a ready standby worker instead
+    // On Linux an editor request runs on a ready standby worker instead
     // of forking (a fork makes the rest of the key pay copy-on-write faults).
     // The job's extra descriptor reaches the worker over the control socket.
     // Any other route here launches a cold worker, which the probe refuses.
@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(bytes, b"handed\n");
     }
 
-    // T575: a descriptor sent with a frame arrives with it, in order; a file
+    // A descriptor sent with a frame arrives with it, in order; a file
     // or pipe carries the frame alone.
     #[cfg(target_os = "linux")]
     #[test]

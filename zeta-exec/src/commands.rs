@@ -1102,7 +1102,7 @@ mod tests {
         assert!(err.is_empty(), "{err}");
     }
 
-    // T974b: an extensionless file marked by chmod +x through zeta (its
+    // An extensionless file marked by chmod +x through zeta (its
     // builtin or an external chmod) is executable for [[ -x ]] and $commands.
     #[cfg(windows)]
     #[test]
@@ -1203,7 +1203,7 @@ mod tests {
         }
     }
 
-    // T603: a key typed while the prompt's prefetch still lists PATH must not
+    // A key typed while the prompt's prefetch still lists PATH must not
     // wait for it (keybench gap=20 missed autosuggest requests: the first key
     // took about 40 ms, so the next keys were already pending).
     #[test]
@@ -1530,7 +1530,7 @@ mod tests {
         );
     }
 
-    // T507: every typed prefix of a command name is looked up while the line
+    // Every typed prefix of a command name is looked up while the line
     // is highlighted. Unwatched directories must rule a name out from their
     // listing (and a missing entry from its absence) without a probe each.
     #[cfg(windows)]
@@ -1563,7 +1563,7 @@ mod tests {
         assert_eq!(platform::PATH_PROBES.get(), 0);
     }
 
-    // T565: a first key typed after a pause at the prompt must not compare
+    // A first key typed after a pause at the prompt must not compare
     // every PATH directory's stamp itself.
     #[cfg(windows)]
     #[test]
@@ -1597,7 +1597,7 @@ mod tests {
         assert!(!guard.as_ref().unwrap().directories[0].can_exclude(b"ec", true));
     }
 
-    // T507: the first key must not list every PATH directory itself.
+    // The first key must not list every PATH directory itself.
     #[cfg(windows)]
     #[test]
     fn editor_prefetch_indexes_the_path_before_the_first_key() {
@@ -1690,7 +1690,7 @@ mod tests {
         }
     }
 
-    // T567: a Windows drive under WSL has no inotify. Its PATH directories are
+    // A Windows drive under WSL has no inotify. Its PATH directories are
     // listed by the prefetch before the first key, and every typed prefix of
     // a command name is ruled out by their stamps, without a listing or a
     // probe on the editor's thread.
@@ -1751,7 +1751,7 @@ mod tests {
             .retain(|p| p != dir.path());
     }
 
-    // T567: after a pause longer than STAMP_TRUST, the next key must not stat
+    // After a pause longer than STAMP_TRUST, the next key must not stat
     // every unwatched PATH directory itself. It keeps the last verdict and one
     // thread compares again; its result is used from then on.
     #[cfg(target_os = "linux")]
@@ -1800,7 +1800,7 @@ mod tests {
             .retain(|p| p != dir.path());
     }
 
-    // T575: a lookup made while a line is edited hands an expired clean
+    // A lookup made while a line is edited hands an expired clean
     // verdict to the refresh thread and keeps it, instead of comparing the
     // stamp itself on the editor's thread.
     #[cfg(target_os = "linux")]

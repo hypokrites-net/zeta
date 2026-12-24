@@ -692,7 +692,7 @@ pub(crate) fn check_handle_access(file: &File, write: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// `-O` / `-G` on Windows (T986, owner decision): the file's owner SID is
+/// `-O` / `-G` on Windows: the file's owner SID is
 /// the current user's SID (or the token's default owner, which an elevated
 /// administrator stamps on what it creates); the file's group SID is the
 /// token's primary group. Follows links, like zsh's stat().
@@ -1335,7 +1335,7 @@ mod mode_tests {
         assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
     }
 
-    // T2060: `>` after umask cuts the file that is there, as without umask.
+    // `>` after umask cuts the file that is there, as without umask.
     #[test]
     fn a_mask_keeps_hidden_files_and_streams_of_an_existing_file() {
         let dir = tempdir().unwrap();

@@ -253,7 +253,7 @@ impl Terminal for Lent<'_> {
 /// the next key repaints anyway. Repainting every byte of a pasted or
 /// driven line keeps the editor busy long enough that input written right
 /// after the line can reach the tty after it returned to cooked mode, where
-/// ISIG turns a ^Z or ^C into a signal and drops the byte (T503).
+/// ISIG turns a ^Z or ^C into a signal and drops the byte.
 /// A status message (zle -M) is still painted: the next key clears it.
 fn typeahead(e: &Editor, decoder: &input::Decoder, exiting: bool) -> bool {
     let (buffered, arrived) = e.terminal_pending;
