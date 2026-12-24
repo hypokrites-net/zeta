@@ -362,7 +362,7 @@ impl Function {
                     out.write_all(b"# traced\n")?;
                 }
                 out.write_all(indent.as_bytes())?;
-                out.write_all(&self.raw_listing())?;
+                out.write_all(&self.mark())?;
                 out.write_all(b"\n}")?;
                 return Ok(());
             }
@@ -459,6 +459,21 @@ impl Function {
         match &self.kind {
             FunctionKind::Defined(d) => d.definition.to_vec(),
             FunctionKind::Body { source, .. } => source.to_vec(),
+            // zsh/parameter names these two marks and no more.
+            FunctionKind::Pending { no_alias, .. } => {
+                let mut out = b"builtin autoload -X".to_vec();
+                out.extend(no_alias.then_some(b'U'));
+                out.extend(self.trace.nested.then_some(b't'));
+                out
+            }
+        }
+    }
+
+    /// The command that marks a function that is not loaded yet as it is. Its
+    /// folder is quoted, unlike in zsh, so that the text can be run again.
+    fn mark(&self) -> Vec<u8> {
+        match &self.kind {
+            FunctionKind::Defined(_) | FunctionKind::Body { .. } => Vec::new(),
             FunctionKind::Pending {
                 path,
                 ksh,
@@ -486,12 +501,9 @@ impl Function {
                         p.parent().filter(|parent| !parent.as_os_str().is_empty())
                     }
                 }) {
+                    let dir = word::directory_bytes(dir);
                     out.push(b' ');
-                    out.extend(expansion::quote_parameter(
-                        &word::directory_bytes(dir),
-                        false,
-                        "",
-                    ));
+                    out.extend(expansion::quote_parameter(&dir, false, ""));
                 }
                 out
             }
@@ -2317,7 +2329,7 @@ print -r -- "$functions[abs]""#,
         assert_eq!(
             out,
             format!(
-                "{expected_frame}---\n{expected_frame}---\n{expected_frame}---\n{expected_frame}---\nbuiltin autoload -XUz /nosuch\n"
+                "{expected_frame}---\n{expected_frame}---\n{expected_frame}---\n{expected_frame}---\nbuiltin autoload -XU\n"
             )
         );
 
@@ -2334,26 +2346,26 @@ print -r -- "$functions[plain]""#,
         assert_eq!(status.last, 0, "{err}");
         assert_eq!(err, "");
         let plain_frame = "plain () {\n\t# undefined\n\tbuiltin autoload -XUz\n}\n";
-        assert_eq!(
-            out,
-            format!("{plain_frame}{plain_frame}{plain_frame}builtin autoload -XUz\n")
-        );
+        let expected = format!("{plain_frame}{plain_frame}{plain_frame}builtin autoload -XU\n");
+        assert_eq!(out, expected);
 
         // Special characters in the folder are quoted as ${(q)...} does.
         let (status, out, err) = eval_at(
-            r#"zmodload zsh/parameter
-folder="/nosuch/a b/c'd\$e#f*g"
+            r#"folder="/nosuch/a b/c'd\$e#f*g"
 autoload -Uz "$folder/abs"
 expected="builtin autoload -XUz ${(q)folder}"
-[[ "$functions[abs]" == "$expected" ]] && print match
-functions abs"#,
+[[ "$(functions abs)" == *"$expected"* ]] && print match
+functions abs
+autoload -Uz /nosuch/abs plain
+whence -v abs plain"#,
             dir.path(),
         );
         assert_eq!(status.last, 0, "{err}");
         assert_eq!(err, "");
         assert_eq!(
             out,
-            "match\nabs () {\n\t# undefined\n\tbuiltin autoload -XUz /nosuch/a\\ b/c\\'d\\$e\\#f\\*g\n}\n"
+            "match\nabs () {\n\t# undefined\n\tbuiltin autoload -XUz /nosuch/a\\ b/c\\'d\\$e\\#f\\*g\n}\n\
+             abs is an autoload shell function from /nosuch/abs\nplain is an autoload shell function\n"
         );
 
         // Re-evaluating the printed text marks the function with the same folder.

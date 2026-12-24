@@ -4533,8 +4533,17 @@ impl Shell<'_> {
         } else if verbose && category == "function" {
             use functions::FunctionKind;
             match &self.functions[arg].kind {
-                FunctionKind::Pending { .. } => {
-                    writeln!(out, "{n} is an autoload shell function")?;
+                FunctionKind::Pending { path, .. } => {
+                    write!(out, "{n} is an autoload shell function")?;
+                    if let Some(path) = path {
+                        out.write_all(b" from ")?;
+                        out.write_all(&expansion::display_quoted(
+                            &word::directory_bytes(path),
+                            self.options.contains("extendedglob"),
+                            self.options.contains("rcquotes"),
+                        ))?;
+                    }
+                    writeln!(out)?;
                 }
                 FunctionKind::Defined(Definition { location, .. })
                 | FunctionKind::Body { location, .. } => {
