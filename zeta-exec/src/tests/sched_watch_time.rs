@@ -94,7 +94,9 @@ fn logcheck_reports_changes_after_the_interval() {
     let records = logins();
     let mut shell = prompt(Some(FixtureLogins::ready(records.clone())));
     assert_eq!(
-        shell.eval("TZ=UTC0; watch=(all); LOGCHECK=10; WATCHFMT='%n %(a.in.out) %D{%H:%M:%S}'",),
+        shell.eval(
+            "export TZ=UTC0; watch=(all); LOGCHECK=10; WATCHFMT='%n %(a.in.out) %D{%H:%M:%S}'",
+        ),
         0
     );
     shell.precmd();

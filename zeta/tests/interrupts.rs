@@ -676,7 +676,7 @@ mod editor {
             let text = terminal.interrupt()?;
             assert!(!text.contains("Q:2") && text.ends_with("st=1"), "{text:?}");
             // An INT trap waits until the other one has run.
-            terminal.line("body='print u\"\":p; repeat 100000; do :; done'")?;
+            terminal.line("body='print u\"\":p; s=$SECONDS; while ((SECONDS-s<2)); do :; done'")?;
             for trap in [
                 "trap 'print I:$((1+1))' INT",
                 "TRAPINT() { print I:$((1+1)) }",

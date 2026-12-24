@@ -9034,7 +9034,7 @@ pub(crate) fn service_transcript(
     shell.session.shell.options.remove_id(opt!("shinstdin"));
     shell.session.shell.eval_context = vec!["cmdarg".into()];
     shell.clock.set_usage(usage);
-    let status = shell.eval(&format!("TZ=UTC0; TERM=dumb; {source}"));
+    let status = shell.eval(&format!("export TZ=UTC0; TERM=dumb; {source}"));
     (status, shell.take_out(), shell.take_err())
 }
 
@@ -9318,7 +9318,7 @@ fn log_reports_changes_on_the_logcheck_interval() {
         login("bea", "tty2", "host"),
     ])));
     assert_eq!(
-        p.eval("zmodload zsh/watch; WATCHFMT='%n %(a.on.off) %D{%H:%M:%S}'; watch=(all); LOGCHECK=10; TZ=UTC0"),
+        p.eval("zmodload zsh/watch; WATCHFMT='%n %(a.on.off) %D{%H:%M:%S}'; watch=(all); LOGCHECK=10; export TZ=UTC0"),
         0
     );
     p.precmd();
@@ -9404,7 +9404,7 @@ fn sched_runs_a_relative_delay_once_before_the_prompt() {
 #[test]
 fn sched_lists_relative_and_absolute_times() {
     let mut p = prompt(None);
-    assert_eq!(p.eval("TZ=UTC; sched +1:30 echo later"), 0);
+    assert_eq!(p.eval("export TZ=UTC; sched +1:30 echo later"), 0);
     assert_eq!(p.eval("sched"), 0);
     assert_eq!(p.take_out(), "  1 Tue Nov 14 23:43:20 echo later\n");
     assert_eq!(

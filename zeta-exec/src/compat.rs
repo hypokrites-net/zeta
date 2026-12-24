@@ -213,7 +213,7 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line}");
         }
         let options = |text: &str| text.lines().filter(|l| l.starts_with("  --")).count();
-        let zeta_and_special = 8;
+        let zeta_and_special = 9;
         assert_eq!(
             options(&text),
             crate::builtins::OPTION_NAMES.len() + 12 + zeta_and_special

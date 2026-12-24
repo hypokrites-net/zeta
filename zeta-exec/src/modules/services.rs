@@ -2917,7 +2917,7 @@ mod tests {
         let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         let shell = &mut session.shell;
         assert!(shell.modules.load("zsh/datetime", true));
-        let script = b"TZ=''; strftime -s stamp '%F %T %z %Z' 0";
+        let script = b"export TZ=''; strftime -s stamp '%F %T %z %Z' 0";
         assert_eq!(shell.evaluate(script, "test", &fds).unwrap(), 0);
         // A host already on UTC can produce the same text via localtime.
         let tz = shell.get("TZ").unwrap().scalar();

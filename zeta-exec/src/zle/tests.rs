@@ -1208,9 +1208,10 @@ fn plugin_entry_points(forks: &std::path::Path) {
         assert!(entry.is_file(), "missing plugin fixture for {plugin}");
         let home = tempdir().unwrap();
         let mut s = plugin_session(home.path());
+        // Windows writes the folder with backslashes, the shell with slashes.
         assert_eq!(
-            s.shell.environment.get("HOME"),
-            Some(home.path().as_os_str())
+            s.shell.environment.get("HOME").map(std::path::Path::new),
+            Some(home.path())
         );
         assert!(s.shell.environment.get("HISTFILE").is_none());
         s.shell.cwd = forks.into();
