@@ -2874,10 +2874,11 @@ mod tests {
             Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         let shell = &mut session.shell;
         assert!(shell.modules.load("zsh/mathfunc", true));
-        shell.random = 42;
+        let initial = crate::params::Random::seeded(42);
+        shell.random = initial;
         let first = shell.math("rand48()").unwrap().float();
         let state = shell.random;
-        assert_ne!(state, 42);
+        assert_ne!(state, initial);
         assert!((0.0..1.0).contains(&first));
         assert_ne!(first, shell.math("rand48()").unwrap().float());
         assert_eq!(state, shell.random);
