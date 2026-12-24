@@ -1000,7 +1000,11 @@ impl Shell<'_> {
         {
             kind.push_str("-hide");
         }
-        if hidden_special || p.is_some_and(|p| p.hide_value) {
+        if clock
+            || self.curses_parameter(name)
+            || table.is_some() && self.modules.table_value_hidden(name)
+            || p.is_some_and(|p| p.hide_value)
+        {
             kind.push_str("-hideval");
         }
         if hidden_special

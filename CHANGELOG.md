@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1964: Waiting for a group of jobs preserves their statuses for a later PID wait, and unmonitored subshells see only their own jobs. Failed arithmetic comparisons use the operands' evaluated values, descriptor-only `exec` clears `$_`, scalar-to-array assignment drops export, and `typeset` honors `+H` on module tables and `+p` for declarations.
 - T1932: floating-point arithmetic results format with 17 significant digits as in zsh 5.9.3 (`%.17g`, adding a trailing `.` when neither `.` nor `e` is present, and `Inf`/`-Inf`/`NaN` for non-finite values), across both the parser and compiled arithmetic trees.
 - T1959: in `[[ ]]`, a lone `!` is never accepted as the operand of a prefix condition (`[[ -z ! ]]`, `[[ -n ! ]]`, `[[ ! -z ! ]]` report a parse error near `!`), `[[ ! -prefix a ]]` negates the failed completion condition to status 0, and `if` or `while` with an `if ... fi` condition rejects a short-form braced body (``parse error near `}'``).
 - T1958: unquoted arithmetic `$((...))` inside `${...}` produces a one-element list without `IFS` splitting, as in zsh 5.9.3, so indexes, offsets and `${#$((...))}` count elements; quoted forms stay scalar.

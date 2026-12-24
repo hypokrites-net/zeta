@@ -1590,6 +1590,25 @@ impl Shell<'_> {
         self.parse_math(text)
     }
 
+    pub(super) fn compare_math(&mut self, left: &str, op: &str, right: &str) -> Result<bool> {
+        // A failed evaluation leaves a zero result and stops further arithmetic.
+        let (left, right, fault) = match self.math(left) {
+            Ok(left) => match self.math(right) {
+                Ok(right) => (left, right, None),
+                Err(fault) => (left, Int(0), Some(fault)),
+            },
+            Err(fault) => (Int(0), Int(0), Some(fault)),
+        };
+        let value = left.binary(op, right)?.truth();
+        match fault {
+            Some(fault) => Err(Fault {
+                condition_value: Some(value),
+                ..fault
+            }),
+            None => Ok(value),
+        }
+    }
+
     /// The number in a subscript, which cannot be left out. zsh does not look
     /// at what stands behind it.
     pub(super) fn math_argument(&mut self, text: &str) -> Result<Number> {

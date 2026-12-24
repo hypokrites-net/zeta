@@ -2442,7 +2442,7 @@ impl Shell<'_> {
                     .expect("every zsh/parameter special has a value"),
                 readonly: table.readonly || frozen,
                 live: !table.readonly,
-                hide_value: true,
+                hide_value: self.modules.table_value_hidden(name),
                 unique,
                 ..Default::default()
             };
@@ -3325,6 +3325,7 @@ impl Shell<'_> {
                 if matches!(param.data, Data::Scalar(_)) {
                     param.case = None;
                     param.justification = None;
+                    param.exported &= self.declaring;
                 }
                 param.number = Numeric::None;
                 param.numeric_value = None;

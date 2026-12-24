@@ -2469,6 +2469,11 @@ impl Shell<'_> {
             out.flush()?;
             return Ok(missing.into());
         }
+        // Both signs of -p request declarations, including with attribute filters.
+        if remove.contains('p') {
+            flags.push('p');
+            remove.retain(|c| c != 'p');
+        }
         let posix = self.options.contains_id(opt!("posixbuiltins"));
         let posix_listing = posix && matches!(kind, "export" | "readonly");
         if posix_listing && !keys.is_empty() {
@@ -2535,8 +2540,8 @@ impl Shell<'_> {
                 if declarations {
                     if posix_listing {
                         if match p.data {
-                            Data::Array(_) => !flags.contains('a'),
-                            Data::Association(_) => !flags.contains('A'),
+                            Data::Array(_) => !attributes.contains('a'),
+                            Data::Association(_) => !attributes.contains('A'),
                             Data::Scalar(_) => false,
                         } {
                             continue;
@@ -3405,6 +3410,7 @@ impl Shell<'_> {
                 }
                 let (frozen, _) = self.modules.table_marks(name);
                 self.modules.mark_table(name, frozen, p.unique);
+                self.modules.set_table_value_hidden(name, p.hide_value);
             } else if tie.as_ref().is_some_and(|(scalar, _, _)| name == scalar) {
                 // The array definition supplies the new fields for the pair.
                 self.store_single(name, p)?;
@@ -5590,7 +5596,12 @@ impl Shell<'_> {
         match cond {
             Condition::Not(v) => {
                 self.cond_note(&[b" !"]);
-                Ok(!self.condition(v, fds)?)
+                self.condition(v, fds)
+                    .map(|value| !value)
+                    .map_err(|mut fault| {
+                        fault.condition_value = fault.condition_value.map(|value| !value);
+                        fault
+                    })
             }
             Condition::And(list) => {
                 for (i, v) in list.iter().enumerate() {
@@ -6192,12 +6203,20 @@ impl Shell<'_> {
                     b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge"
                 ) =>
             {
+                let relation = match op.as_slice() {
+                    b"-eq" => "==",
+                    b"-ne" => "!=",
+                    b"-lt" => "<",
+                    b"-le" => "<=",
+                    b"-gt" => ">",
+                    _ => ">=",
+                };
                 // Only [[ ... ]] evaluates arithmetic expressions.
-                let mut operand = |raw: &[u8]| {
+                if builtin.is_none() {
+                    return self.compare_math(&text(a), relation, &text(b));
+                }
+                let operand = |raw: &[u8]| {
                     let value = text(raw);
-                    if builtin.is_none() {
-                        return self.math(&value);
-                    }
                     let digits = value.trim_ascii_start();
                     if digits.is_empty() {
                         return Ok(arithmetic::Number::Int(0));
@@ -6213,18 +6232,7 @@ impl Shell<'_> {
                 };
                 let l = operand(a)?;
                 let r = operand(b)?;
-                Ok(l.binary(
-                    match op.as_slice() {
-                        b"-eq" => "==",
-                        b"-ne" => "!=",
-                        b"-lt" => "<",
-                        b"-le" => "<=",
-                        b"-gt" => ">",
-                        _ => ">=",
-                    },
-                    r,
-                )?
-                .truth())
+                Ok(l.binary(relation, r)?.truth())
             }
             [first, rest @ ..] => {
                 let name = match rest {
@@ -7901,6 +7909,57 @@ mod tests {
         let mut state = runtime_from_environment("zsh", dir.path().into(), &[], environment);
         state.eval_context = vec!["cmdarg".into()];
         crate::tests::eval_in(script, state)
+    }
+
+    #[test]
+    fn exec_with_only_redirections_clears_the_previous_argument() {
+        let (status, out, err) = fresh_listing("print a b; exec 3>&1; print \"$_\"");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "a b\n\n", "")
+        );
+    }
+
+    #[test]
+    fn failed_arithmetic_comparison_keeps_the_computed_status() {
+        for (test, expected) in [("1 -eq 1+", 1), ("0 -eq 1+", 0), ("! 1 -eq 1+", 0)] {
+            let (status, out, err) = fresh_listing(&format!("[[ {test} ]]; print $?"));
+            assert_eq!((status.last, out.as_str()), (expected, ""), "{test}");
+            assert!(
+                err.contains("bad math expression: operand expected at end of string"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_array_assignment_clears_a_scalars_export_attribute() {
+        let (status, out, err) = fresh_listing("export x=1; x=(1 2); typeset -p x");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "typeset -a x=( 1 2 )\n", "")
+        );
+    }
+
+    #[test]
+    fn typeset_can_reveal_and_hide_the_value_of_a_module_table() {
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/parameter; typeset +H aliases; print ${(t)aliases} $parameters[aliases]
+             typeset -H aliases; print ${(t)aliases}; typeset +H aliases
+             zmodload -u zsh/parameter; zmodload zsh/parameter; print ${(t)aliases}",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            "association-hide-special association-hide-special\nassociation-hide-hideval-special\nassociation-hide-hideval-special\n"
+        );
+    }
+
+    #[test]
+    fn either_sign_of_typeset_p_prints_filtered_declarations() {
+        let (status, out, err) = fresh_listing("typeset -A q=(a b); typeset +pA; typeset -pA");
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, "typeset -A q=( [a]=b )\ntypeset -A q=( [a]=b )\n");
     }
 
     #[test]
