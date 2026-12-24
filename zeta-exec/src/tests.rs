@@ -7448,6 +7448,12 @@ fn seeded_random_matches_zsh_on_linux() {
         0,
         "0 17767 9158 6249\n1 17767 9158 6249\n-1 23355 14028 10760\n417 25154 15971 18747\n2147483648 3421 23264 10016\n999999 27127 24238 18208\n24500\n",
     );
+    // The seed of a local RANDOM ends with its function, that of a subshell with it.
+    expect(
+        "RANDOM=7; x=$RANDOM; f() { local RANDOM=7; }; RANDOM=42; f; [[ $RANDOM != $x ]] && print kept; RANDOM=42; (RANDOM=7); print $RANDOM $RANDOM",
+        0,
+        "kept\n15942 17508\n",
+    );
 }
 
 #[test]
