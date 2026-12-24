@@ -222,6 +222,54 @@ impl std::ops::Deref for Functions {
     }
 }
 impl Functions {
+    // On Windows a shell function can supply group records to callers
+    // that otherwise fall back to reading a Unix group file. Keep a real
+    // getent on PATH authoritative. Parse only on first use, like a
+    // function received from the parent shell.
+    #[cfg(windows)]
+    pub(super) fn install_group_lookup(&mut self) {
+        let definition = br#"getent() {
+    emulate -L zsh
+    if [[ $1 != group ]] || (( $+commands[getent] )); then
+        command getent "$@"
+        return
+    fi
+    shift
+    local name id key
+    local -i missing=0
+    if (( ! $# )); then
+        for name id in "${(@kv)usergroups}"; do
+            print -r -- "${name}:x:${id}:"
+        done
+        return 0
+    fi
+    for key; do
+        for name id in "${(@kv)usergroups}"; do
+            if [[ $key == "$name" || $key == "$id" ]]; then
+                print -r -- "${name}:x:${id}:"
+                continue 2
+            fi
+        done
+        missing=2
+    done
+    return $missing
+}"#;
+        self.insert(
+            b"getent".to_vec(),
+            Function {
+                kind: FunctionKind::Defined(Definition {
+                    location: ("".into(), 0),
+                    no_alias: true,
+                    parse_options: Default::default(),
+                    definition: definition.as_slice().into(),
+                    tree: FunctionCode::Inherited(Default::default()),
+                }),
+                sticky: None,
+                trace: Trace::default(),
+            },
+        );
+    }
+
     pub(super) fn has_traps(&self) -> bool {
         self.trap_count != 0
     }

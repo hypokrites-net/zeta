@@ -62,6 +62,61 @@ fn fizsh_layout(source: &Path, home: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The checkout can belong to a different user in a sandbox. Exercise the
+// installed layout without relaxing the shell's automatic fpath checks.
+fn plugin_command(zeta: &Path, test: &Path, home: &Path) -> io::Result<Command> {
+    let fork = test.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let version = home.join(zeta_exec::ZSH_VERSION);
+    let functions = version.join("functions");
+    // compaudit checks the immediate parent as well as each fpath entry.
+    zeta_exec::create_private_dir(&version)?;
+    zeta_exec::create_private_dir(&functions)?;
+    for file in include_str!("../../tools/zsh-functions.list").lines() {
+        let name = Path::new(file)
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        fs::copy(fork.join(file), functions.join(name))?;
+    }
+    let mut cmd = Command::new(zeta);
+    runner::isolate(&mut cmd, home);
+    // Native zsh supplies LOGNAME even in a cleared environment. On
+    // Windows the shell derives it from USERNAME. An empty name breaks
+    // compaudit's private-group check on both platforms.
+    #[cfg(windows)]
+    if let Some(user) = env::var_os("USERNAME") {
+        cmd.env("LOGNAME", user);
+    }
+    cmd.env("FPATH", functions);
+    Ok(cmd)
+}
+
+#[test]
+fn plugin_fpath_passes_the_directory_audit_and_loads_helpers() {
+    let home = tempfile::tempdir().unwrap();
+    let cmd = plugin_command(Path::new("zeta"), &xtask::test_dir(), home.path()).unwrap();
+    let setting = |name: &str| {
+        cmd.get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, v)| v)
+    };
+    #[cfg(windows)]
+    if env::var_os("USERNAME").is_some() {
+        assert!(!setting("LOGNAME").unwrap().is_empty());
+    }
+    let fpath = setting("FPATH").unwrap();
+    // zsh 5.9.3 returns zero with the reviewed files and private parent.
+    // Check the same qualifiers in process, without launching a shell.
+    let code = r#"
+fpath=("$1")
+setopt extendedglob
+bad=( ${^fpath}(N-f:g+w:,-f:o+w:,-^u0u${EUID}) ${^fpath:h}(N-f:g+w:,-f:o+w:,-^u0u${EUID}) )
+(( ! $#bad )) && autoload -Uz +X compinit compaudit compdump _main_complete is-at-least colors add-zsh-hook
+"#;
+    let script = zeta_parse::parse(code).unwrap();
+    let status = zeta_exec::execute_with_args(&script, code, "zsh", &[fpath.into()]).unwrap();
+    assert_eq!(status.last, 0);
+}
+
 pub fn run() -> io::Result<bool> {
     let reference = env::var_os("REFDIR").map(PathBuf::from);
     let zeta = super::build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
@@ -109,12 +164,12 @@ pub fn run() -> io::Result<bool> {
         (
             "fizsh",
             "scripts/fizshrc.zsh",
-            r#"(( $+widgets[history-substring-search-up] && $+functions[_zsh_highlight] && $+functions[compdef] ))"#,
+            r#"[[ -o correct ]] && (( $+functions[precmd] && $+widgets[history-substring-search-up] && $+functions[_zsh_highlight] && $+functions[compdef] ))"#,
         ),
         (
             "antigen",
             "antigen.zsh",
-            r#"(( $+functions[antigen] )) && -antigen-interactive-mode && antigen version"#,
+            r#"(( $+functions[antigen] && $+functions[compdump] && $+functions[_main_complete] )) && [[ $_comps[antigen] == _antigen ]] && -antigen-interactive-mode && antigen version"#,
         ),
         (
             "powerline",
@@ -152,8 +207,7 @@ pub fn run() -> io::Result<bool> {
             failed += 1;
             continue;
         }
-        let mut cmd = Command::new(&zeta);
-        runner::isolate(&mut cmd, home.path());
+        let mut cmd = plugin_command(&zeta, &test, home.path())?;
         cmd.env("ZSH_FORKS", std::path::absolute(&forks)?);
         match name {
             "fizsh" => {

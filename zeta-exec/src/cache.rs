@@ -189,15 +189,18 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
         _handles: handles,
     })
 }
-fn ensure_dir(path: &Path) -> io::Result<()> {
+/// Create a new owner-only directory, without inheriting a writable DACL.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    let made = {
+    {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(path)
-    };
+    }
     #[cfg(windows)]
-    let made = platform::create_cache_dir(path);
-    match made {
+    platform::create_cache_dir(path)
+}
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    match create_private_dir(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
