@@ -7,6 +7,8 @@ pub struct Console {
     pub(super) disable_paste: bool,
     pub(super) flow_control: bool,
     pub(super) saved: Option<libc::termios>,
+    /// The modes of the editor.
+    raw: Option<libc::termios>,
     pub(super) output: Option<std::fs::File>,
     size: (usize, usize),
 }
@@ -40,7 +42,25 @@ impl Console {
             self.output = Some(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
         }
         self.size = self.dimensions()?;
-        self.saved = Some(input_modes(0, cbreak, self.flow_control)?);
+        let (saved, raw) = input_modes(0, cbreak, self.flow_control)?;
+        (self.saved, self.raw) = (Some(saved), Some(raw));
+        Ok(())
+    }
+    /// A program that a widget started can end, or stop, with other modes.
+    pub(super) fn raw_again(&self) -> io::Result<()> {
+        let (Some(_), Some(raw)) = (&self.saved, &self.raw) else {
+            return Ok(());
+        };
+        let mut modes = MaybeUninit::uninit();
+        // SAFETY: tcgetattr initializes the termios on success.
+        unsafe {
+            check(libc::tcgetattr(0, modes.as_mut_ptr()))?;
+            let now = modes.assume_init();
+            let flags = |m: &libc::termios| (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc);
+            if flags(&now) != flags(raw) {
+                check(libc::tcsetattr(0, libc::TCSANOW, raw))?;
+            }
+        }
         Ok(())
     }
     pub(super) fn write_screen(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -131,7 +151,12 @@ impl Console {
     }
 }
 
-fn input_modes(fd: libc::c_int, cbreak: bool, flow: bool) -> io::Result<libc::termios> {
+/// Set the modes of the editor. Returns those of the user, and the new ones.
+fn input_modes(
+    fd: libc::c_int,
+    cbreak: bool,
+    flow: bool,
+) -> io::Result<(libc::termios, libc::termios)> {
     let mut modes = MaybeUninit::uninit();
     // tcgetattr initializes the termios on success. Widgets still print
     // through ordinary shell descriptors while the editor owns the tty.
@@ -158,12 +183,17 @@ fn input_modes(fd: libc::c_int, cbreak: bool, flow: bool) -> io::Result<libc::te
         } else {
             libc::cfmakeraw(&mut raw);
             raw.c_oflag = original.c_oflag | libc::ONLCR;
+            // ^C stays a signal, or nothing could end a widget that loops. The
+            // other keys that send one are keys of the editor.
+            raw.c_lflag |= original.c_lflag & libc::ISIG;
+            raw.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
+            raw.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
             if flow {
                 raw.c_iflag |= original.c_iflag & (libc::IXON | libc::IXOFF);
             }
         }
         check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
-        Ok(original)
+        Ok((original, raw))
     }
 }
 
@@ -189,7 +219,7 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
         .unwrap();
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
-    let original = input_modes(slave.as_raw_fd(), false, false).unwrap();
+    let (original, _) = input_modes(slave.as_raw_fd(), false, false).unwrap();
     assert_ne!(original.c_oflag & libc::OPOST, 0);
     slave.write_all(b"left\nright\n").unwrap();
     let mut console = Console {
@@ -243,7 +273,7 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     user.c_iflag |= libc::IXON;
     user.c_cc[libc::VSUSP] = 0x1a;
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
-    let saved = input_modes(fd, true, false).unwrap();
+    let (saved, _) = input_modes(fd, true, false).unwrap();
     assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
     assert_eq!(modes(fd).c_lflag & (libc::ICANON | libc::ECHO), 0);
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &saved)).unwrap() };

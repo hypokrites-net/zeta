@@ -2756,6 +2756,8 @@ impl Shell<'_> {
         #[cfg(unix)]
         let continuation = if matches!(state, JobState::Stopped(_))
             && self.current_shell_depth > 0
+            // The rest of a widget belongs to the line, and goes on.
+            && self.editor.is_none()
             && self.owns_process
             && tty.is_some()
         {

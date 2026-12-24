@@ -343,6 +343,14 @@ impl Shell<'_> {
         Some(sig)
     }
 
+    /// ^C was typed at a terminal that gives it as a key.
+    pub(super) fn interrupt_key(&mut self, fds: &Descriptors) {
+        if !self.run_trap("INT", fds, true) {
+            self.last = 130;
+            self.jump = Some(Jump::TrapInterrupt);
+        }
+    }
+
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
         #[cfg(windows)]
         if let Some(target) = &self.signal_target {

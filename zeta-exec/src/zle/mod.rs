@@ -1553,6 +1553,14 @@ impl Shell<'_> {
             self.jump = Some(Jump::Exit);
         }
     }
+    fn accepted(&self) -> bool {
+        self.jump.is_none() && self.editor.as_ref().unwrap().result == Outcome::Accept
+    }
+    fn line_aborted(&mut self, name: &str, line: Vec<u8>, fds: &Descriptors) {
+        if let Err(error) = self.assign(name, crate::Data::Scalar(line), false, fds) {
+            self.report(error, fds, None);
+        }
+    }
     /// The editor of a finished line. Once the line is off the screen, TMOUT
     /// tells why the shell ends.
     fn end_editor(&mut self, fds: &Descriptors) -> Editor {
@@ -1575,6 +1583,41 @@ impl Shell<'_> {
     /// with_refresh, lending the editor's decoder (and key timeout) so the
     /// widget can read keys and pastes as zsh's widgets do.
     fn with_refresh_input(
+        &mut self,
+        run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
+        term: &mut impl Terminal,
+        paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
+        input: Option<(&mut input::Decoder, Option<Duration>)>,
+    ) -> Result<i32> {
+        term.user_code(true)?;
+        let status = (self.last, self.pipeline.clone());
+        let result = self.lend_terminal(run, term, paint, input);
+        if !self.exits() {
+            (self.last, self.pipeline) = status;
+        }
+        term.user_code(false)?;
+        result
+    }
+    /// with_refresh for the traps of signals, whose status counts.
+    fn run_traps(
+        &mut self,
+        fds: &Descriptors,
+        term: &mut impl Terminal,
+        paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
+        run: impl FnOnce(&mut Shell<'_>) + Send,
+    ) -> io::Result<()> {
+        term.user_code(true)?;
+        let run = |sh: &mut Shell<'_>| {
+            sh.plain_output()?;
+            run(sh);
+            Ok(0)
+        };
+        if let Err(error) = self.lend_terminal(run, term, paint, None) {
+            self.report(error, fds, None);
+        }
+        term.user_code(false)
+    }
+    fn lend_terminal(
         &mut self,
         run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
         term: &mut impl Terminal,
@@ -1662,13 +1705,6 @@ impl Shell<'_> {
                         if alarm != before {
                             output.read(WidgetRead::Alarm(alarm), vec![])?;
                         }
-                        if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
-                            // The way out needs no message.
-                            return Err(Fault {
-                                code: self.last,
-                                ..Fault::error("")
-                            });
-                        }
                         if self.jump.is_none() && self.active_traps == 0 {
                             continue;
                         }
@@ -1677,6 +1713,13 @@ impl Shell<'_> {
                             let e = self.editor.as_mut().unwrap();
                             let keys = e.keys.clone();
                             e.pushed_keys.push(keys);
+                        }
+                        if self.jump.is_some() {
+                            // Neither the way out nor ^C needs a message.
+                            return Err(Fault {
+                                code: self.last,
+                                ..Fault::error("")
+                            });
                         }
                         return Err(e.into());
                     }
@@ -2355,7 +2398,13 @@ fn perform<T: Terminal>(
     decoder.signal_aware = shell.host.is_some();
     // Only a shell with a host takes them; for another one they stay.
     let mut signal = decoder.signal_aware && crate::signals::pending();
-    shell.pending_signals(fds);
+    if signal {
+        shell.run_traps(fds, t, &mut paint, |sh| {
+            sh.pending_signals(fds);
+        })?;
+    } else {
+        shell.pending_signals(fds);
+    }
     let alarm = shell.editor.as_ref().unwrap().alarm;
     if shell.jump.is_none()
         && (shell.schedule_due() || alarm.is_some_and(|at| Instant::now() >= at))
@@ -2381,9 +2430,15 @@ fn perform<T: Terminal>(
     if shell.jump == Some(Jump::Exit) {
         return Ok(true);
     }
-    // An interrupt, or a trap that returned an error, ends the line.
-    if shell.jump.take().is_some() {
-        shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
+    if let Some(jump) = shell.jump.take() {
+        let e = shell.editor.as_mut().unwrap();
+        let rings = e.interrupt();
+        if e.result == Outcome::Interrupt {
+            e.ended_by = Some(jump);
+        }
+        if rings && let Some(bytes) = shell.bell() {
+            t.write(&bytes)?;
+        }
         return Ok(true);
     }
     if shell.options.contains("notify") {
@@ -2448,17 +2503,8 @@ fn perform<T: Terminal>(
             shell.fd_handlers.remove(&fd);
         }
     }
-    let beep = shell.options.contains("beep");
-    let zbeep = shell.get("ZBEEP").map(|v| v.scalar());
-    let bell = |t: &mut T| {
-        if let Some(bytes) = &zbeep {
-            t.write(&keymap::parse_key(bytes))
-        } else if beep {
-            t.write(b"\x07")
-        } else {
-            Ok(())
-        }
-    };
+    let bell_bytes = shell.bell();
+    let bell = |t: &mut T| bell_bytes.as_ref().map_or(Ok(()), |bytes| t.write(bytes));
     for keys in shell.editor.as_mut().unwrap().pushed_keys.drain(..) {
         decoder.push(&keys);
     }
@@ -2557,6 +2603,16 @@ fn perform<T: Terminal>(
         }
         Key::Bound(k, b) => (k, b),
     };
+    // The user's own binding of ^C is a key like any other.
+    if keys == [3]
+        && !t.interrupts()
+        && matches!(&binding, Binding::Widget(w)
+            if matches!(w.as_str(), "undefined-key" | "self-insert" | "send-break"))
+    {
+        shell.editor.as_mut().unwrap().key_arrived();
+        shell.run_traps(fds, t, &mut paint, |sh| sh.interrupt_key(fds))?;
+        return Ok(true);
+    }
     shell.editor.as_mut().unwrap().pasted = None;
     let mut w = match binding {
         Binding::Widget(w) => w,
@@ -2742,10 +2798,6 @@ fn perform<T: Terminal>(
     let user = shell.widgets.contains_key(&w);
     let eof_hint = (shell.options.contains("ignoreeof") && !user).then(|| shell.exit_hint());
     let e = shell.editor.as_mut().unwrap();
-    // Raw input disables the terminal driver's interrupt character.
-    if e.keys == [3] && matches!(w.as_str(), "undefined-key" | "self-insert") {
-        w = "send-break".into();
-    }
     if e.keys == [4]
         && e.line.text.is_empty()
         && e.prebuffer.is_empty()
@@ -2781,9 +2833,6 @@ fn perform<T: Terminal>(
         return Ok(true);
     }
     e.record_keys(&w);
-    if w == "send-break" && e.keys == [3] {
-        shell.dispatch_trap("INT", fds);
-    }
     if matches!(
         w.trim_start_matches('.'),
         "vi-put-after" | "vi-put-before" | "put-replace-selection"
@@ -2976,7 +3025,18 @@ impl Interactive {
                 let reported = term.reported_size()?;
                 self.shell.editor_dimensions(reported);
                 let size = drawing_size(reported);
+                term.user_code(true)?;
+                let status = self.shell.last;
                 let (mut left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                // ^C ends what the prompt runs. The line is still to come.
+                if self.shell.interrupt_waits() {
+                    self.shell.pending_signals(&self.fds);
+                }
+                term.user_code(false)?;
+                if self.shell.jump == Some(Jump::TrapInterrupt) {
+                    self.shell.jump = None;
+                    self.shell.last = status;
+                }
                 if self.shell.options.contains("promptcr") {
                     term.write(b"\r")?;
                 }
@@ -3081,8 +3141,14 @@ impl Interactive {
                         }
                     }
                 }
-                self.shell
-                    .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
+                if self.shell.accepted() {
+                    self.shell
+                        .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
+                    if self.shell.jump == Some(Jump::TrapInterrupt) {
+                        self.shell.jump = None;
+                        self.shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
+                    }
+                }
                 cursor.lock().unwrap().reset(term)?;
                 let fds = &self.fds;
                 let refused = self
@@ -3121,7 +3187,16 @@ impl Interactive {
             }
             match e.result {
                 Outcome::Interrupt => {
-                    self.shell.last = 130;
+                    let line = e.line.text.iter().collect::<String>().into_bytes();
+                    self.shell.line_aborted("ZLE_LINE_ABORTED", line, &self.fds);
+                    // The end of a loop in a widget has left the status alone.
+                    if self.shell.last == 0 {
+                        self.shell.last = 1;
+                    }
+                    for keys in &e.pushed_keys {
+                        decoder.push(keys);
+                    }
+                    decoder.line_aborted();
                     pre.clear();
                     continue;
                 }
@@ -3647,7 +3722,9 @@ impl Shell<'_> {
                     }
                 }
             }
-            if let Some(widget) = edit.finish_widget.as_deref() {
+            if !self.accepted() {
+                // An aborted line has no end.
+            } else if let Some(widget) = edit.finish_widget.as_deref() {
                 if let Err(error) =
                     self.with_refresh(|sh| sh.invoke(widget, &[], fds), term, &mut paint)
                 {
@@ -3671,6 +3748,16 @@ impl Shell<'_> {
             self.keymaps.set_alias("main", id);
         }
         run.and(restore)?;
+        if e.result == Outcome::Interrupt {
+            self.line_aborted("ZLE_VARED_ABORTED", e.text().into_bytes(), fds);
+            if e.ended_by == Some(Jump::TrapInterrupt) {
+                self.jump = e.ended_by;
+            } else if e.ended_by.is_none()
+                && let Some(interrupted) = &mut self.vared_interrupted
+            {
+                *interrupted = true;
+            }
+        }
         Ok(match e.result {
             Outcome::Accept => Some(e.line.text.into_iter().collect::<String>().into_bytes()),
             Outcome::Interrupt | Outcome::Eof | Outcome::Editing => None,

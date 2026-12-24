@@ -25,7 +25,6 @@ fn shell() -> OsString {
 struct Terminal<'a> {
     input: &'a mut File,
     output: Arc<Mutex<String>>,
-    #[cfg(unix)]
     home: &'a std::path::Path,
     /// The process ID of the shell.
     pid: String,
@@ -137,7 +136,6 @@ fn try_session(
             let mut terminal = Terminal {
                 input,
                 output,
-                #[cfg(unix)]
                 home: home.path(),
                 pid: String::new(),
                 seen: 0,
@@ -346,6 +344,419 @@ fn the_line_after_an_interrupted_one_runs() {
         terminal.until("O:2")?;
         Ok(())
     });
+}
+
+/// What runs while a line is edited.
+mod editor {
+    use super::*;
+
+    const LOOP: &str = "print u'':p; while :; do :; done; print N:$((1+1))";
+
+    impl Terminal<'_> {
+        /// Bind `^T` to a widget that is this function.
+        fn widget(&mut self, body: &str) -> io::Result<()> {
+            self.line(&format!("w() {{ {body} }}; zle -N w; bindkey ^T w"))
+        }
+
+        /// Type `text` at a new prompt and leave it there.
+        fn typed(&mut self, text: &str) -> io::Result<()> {
+            self.line("print r''eady")?;
+            self.until("ready")?;
+            self.until("R> ")?;
+            self.keys(text)?;
+            self.until(text)?;
+            Ok(())
+        }
+
+        /// Interrupt what has printed `u:p`, and return what is printed up to
+        /// the next prompt, with the status that is found there.
+        fn interrupt(&mut self) -> io::Result<String> {
+            self.until("u:p")?;
+            self.key("\x03")?;
+            let mut text = self.until("R> ")?;
+            text.push_str(&self.status()?);
+            Ok(text)
+        }
+
+        fn runs_the_next_line(&mut self) -> io::Result<()> {
+            self.line("print O:$((1+1))")?;
+            self.until("O:2").map(drop)
+        }
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_widget_and_the_line() {
+        let program =
+            "$SHELL_UNDER_TEST -fc 'print u\"\":p; while :; do :; done'; print N:$((1+1))";
+        let mut bodies = vec![
+            LOOP,
+            program,
+            "print u'':p; read -k x; print N:$((1+1))",
+            "print u'':p; zselect -t 6000; print N:$((1+1))",
+            "x=$(print -u2 u'':p; while :; do :; done); print N:$((1+1))",
+            "(print u'':p; while :; do :; done); print N:$((1+1))",
+            "zle v; print N:$((1+1))",
+            "print u'':p; zle read-command; print N:$((1+1))",
+        ];
+        if oracle().is_none() {
+            // zsh 5.9.3 has no sleep builtin.
+            bodies.push("print u'':p; sleep 60; print N:$((1+1))");
+        }
+        session(&[], |terminal| {
+            terminal.line("zmodload zsh/zselect; zmodload zsh/sleep 2>/dev/null")?;
+            terminal.line(&format!("v() {{ {LOOP} }}; zle -N v"))?;
+            for body in bodies {
+                terminal.widget(body)?;
+                terminal.typed("print Q:$((1+1))")?;
+                terminal.keys("\x14")?;
+                let text = terminal.interrupt()?;
+                assert!(
+                    !text.contains("N:2") && !text.contains("Q:2") && text.ends_with("st=1"),
+                    "{body}: {text:?}"
+                );
+                terminal.line("print A:$ZLE_LINE_ABORTED.")?;
+                terminal.until("A:print Q:$((1+1)).")?;
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_widget_that_cleans_up_goes_on_after_an_interrupt() {
+        session(&[], |terminal| {
+            terminal.widget(
+                "{ print u'':p; while :; do :; done } always { TRY_BLOCK_INTERRUPT=0 }; \
+                 LBUFFER+=2",
+            )?;
+            terminal.typed("print Q:")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            terminal.key("\r")?;
+            terminal.until("Q:2")?;
+            // A recursive edit ends with the status 1.
+            terminal.widget("print u'':p; zle recursive-edit; LBUFFER+=$((1+$?))")?;
+            terminal.typed("print P:")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            terminal.key("\r")?;
+            terminal.until("P:2")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_hooks_of_a_line() {
+        session(&[], |terminal| {
+            terminal.line(&format!(
+                "zle-line-pre-redraw() {{ [[ $BUFFER == *Q ]] || return; {LOOP} }}; \
+                 zle-line-finish() {{ [[ $BUFFER == *F ]] || return; {LOOP} }}; \
+                 zle-line-init() {{ (( $+I )) || return; unset I; {LOOP} }}; \
+                 zle -N zle-line-pre-redraw; zle -N zle-line-finish; zle -N zle-line-init"
+            ))?;
+            terminal.typed("print N:$((1+1)) ")?;
+            terminal.keys("Q")?;
+            let text = terminal.interrupt()?;
+            assert!(!text.contains("N:2") && text.ends_with("st=1"), "{text:?}");
+            terminal.typed("print N:$((1+1)) ")?;
+            terminal.keys("F\r")?;
+            let text = terminal.interrupt()?;
+            assert!(!text.contains("N:2") && text.ends_with("st=1"), "{text:?}");
+            // The line that is interrupted has no end of its own.
+            terminal.typed("print N:$((1+1)) F")?;
+            terminal.key("\x03")?;
+            let text = terminal.until("R> ")?;
+            assert!(!text.contains("u:p"), "{text:?}");
+            terminal.line("I=")?;
+            let text = terminal.interrupt()?;
+            assert!(!text.contains("N:2") && text.ends_with("st=1"), "{text:?}");
+            terminal.runs_the_next_line()
+        });
+    }
+
+    #[test]
+    fn hooks_leave_the_status_alone() {
+        session(&[], |terminal| {
+            terminal.line("zle-line-init() { return 3 }; zle -N zle-line-init")?;
+            assert!(terminal.status()?.ends_with("st=0"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_handler_of_a_descriptor() {
+        session(&[], |terminal| {
+            terminal.line(&format!("h() {{ zle -F $1; {LOOP} }}"))?;
+            terminal.line("exec {fd}< <(while [[ ! -e go ]]; do :; done; print x)")?;
+            terminal.line("zle -F $fd h")?;
+            terminal.typed("print Q:$((1+1))")?;
+            std::fs::write(terminal.home.join("go"), "")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            // zsh notices at the next key.
+            terminal.key("\r")?;
+            let text = terminal.status()?;
+            assert!(!text.contains("N:2") && !text.contains("Q:2"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_completion_and_leaves_the_line() {
+        session(&[], |terminal| {
+            terminal.line(&format!(
+                "c() {{ compadd abc abd; {LOOP} }}; zle -C cc complete-word c; bindkey ^T cc"
+            ))?;
+            terminal.typed("print Q:$((1+1)) a")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            terminal.key("z\r")?;
+            // Nothing of the matches found so far is inserted.
+            let text = terminal.until("Q:2 az")?;
+            assert!(!text.contains("N:2"), "{text:?}");
+            // So does a widget that called it.
+            terminal.widget("zle cc; LBUFFER+=.$?.")?;
+            terminal.typed("print P:$((1+1)) a")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            terminal.key("\r")?;
+            terminal.until("P:2 a.130.")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_a_search_and_leaves_the_line() {
+        session(&[], |terminal| {
+            let searches = [("\x12rea", "bck-i-search:"), ("\x1bxund", "execute:")];
+            for (number, (keys, prompt)) in searches.iter().enumerate() {
+                let text = format!("print Q{number}:$((1+1))");
+                terminal.typed(&text)?;
+                terminal.keys(keys)?;
+                terminal.until(prompt)?;
+                terminal.key("\x03")?;
+                terminal.key("\r")?;
+                terminal.until(&format!("Q{number}:2"))?;
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_trap_that_succeeds_keeps_the_text() {
+        session(&[], |terminal| {
+            for trap in [
+                "trap 'print T:$((1+1))' INT",
+                "TRAPINT() { print T:$((1+1)) }",
+            ] {
+                terminal.line(trap)?;
+                terminal.typed("print Q:")?;
+                terminal.key("\x03")?;
+                terminal.until("T:2")?;
+                terminal.key("2\r")?;
+                terminal.until("Q:2")?;
+            }
+            terminal.line("trap - INT; trap '' INT")?;
+            terminal.typed("print P:")?;
+            terminal.key("\x03")?;
+            terminal.key("2\r")?;
+            terminal.until("P:2")?;
+            // The line is drawn again below what the trap prints.
+            terminal.line("trap - INT; TRAPINT() { zle -I; print T:$((1+1)) }")?;
+            terminal.typed("print Q:")?;
+            terminal.key("\x03")?;
+            terminal.until("T:2")?;
+            terminal.until("R> print Q:")?;
+            terminal.key("2\r")?;
+            terminal.until("Q:2")?;
+            // One that fails ends the line, and tells the status.
+            terminal.line("TRAPINT() { return 5 }")?;
+            terminal.typed("print N:$((1+1))")?;
+            terminal.key("\x03")?;
+            let mut text = terminal.until("R> ")?;
+            text.push_str(&terminal.status()?);
+            assert!(!text.contains("N:2") && text.ends_with("st=5"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_vared_and_the_line_around_it() {
+        session(&[], |terminal| {
+            terminal.line("v=foo; vared v; print N:$((1+1))")?;
+            terminal.until("foo")?;
+            terminal.until("foo")?;
+            terminal.keys("bar")?;
+            terminal.until("bar")?;
+            terminal.key("\x03")?;
+            let mut text = terminal.until("R> ")?;
+            text.push_str(&terminal.status()?);
+            assert!(
+                !text.contains("N:2") && text.ends_with("st=130"),
+                "{text:?}"
+            );
+            terminal.line("print A:$v:$ZLE_VARED_ABORTED.")?;
+            terminal.until("A:foo:foobar.")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_ends_what_a_prompt_runs() {
+        session(&[], |terminal| {
+            // Each substitution is a process, so the file tells the next one.
+            terminal.line("setopt promptsubst; f() { [[ -e go ]] && return; : >go; print -u2 u'':p; while :; do :; done }")?;
+            terminal.line("PS1='$(f)S''> '")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            terminal.runs_the_next_line()
+        });
+    }
+
+    #[test]
+    fn a_paste_and_a_held_key_arrive_whole() {
+        session(&[], |terminal| {
+            let held = "x".repeat(1500);
+            for (before, after) in [("", ""), ("\x1b[200~", "\x1b[201~")] {
+                terminal.line("print r''eady")?;
+                terminal.until("ready")?;
+                terminal.until("R> ")?;
+                terminal.keys(&format!("print L:${{#:-{before}{held}{after}}}.\r"))?;
+                terminal.until("L:1500.")?;
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_interrupt_does_not_make_commands_of_a_paste() {
+        if oracle().is_some() {
+            // zsh runs the lines that arrive after the key.
+            return;
+        }
+        for setup in ["", "p() { zle .bracketed-paste }; zle -N bracketed-paste p"] {
+            session(&[], |terminal| {
+                terminal.line(setup)?;
+                terminal.typed("")?;
+                terminal.keys("\x1b[200~print A")?;
+                terminal.key("\x03")?;
+                terminal.key("\rprint N:$((1+1))\r\x1b[201~")?;
+                terminal.key("\x03")?;
+                terminal.line("print O:$((1+1))")?;
+                let text = terminal.until("O:2")?;
+                assert!(!text.contains("N:2"), "{text:?}");
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn an_interrupt_at_the_prompt_leaves_jobs_alone() {
+        session(&[], |terminal| {
+            let job = "while [[ ! -e go ]]; do :; done; print D:$((1+1))";
+            terminal.line(&format!("$SHELL_UNDER_TEST -fc '{job}' &"))?;
+            terminal.line(&format!("exec {{fd}}< <({job})"))?;
+            terminal.typed("print N:$((1+1))")?;
+            terminal.key("\x03")?;
+            terminal.until("R> ")?;
+            std::fs::write(terminal.home.join("go"), "")?;
+            terminal.until("D:2")?;
+            terminal.line("read -u $fd x; print E:$x.")?;
+            terminal.until("E:D:2.")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_widget_bound_to_the_interrupt_key_runs() {
+        // No setting of the console gives the key to a widget, as stty does.
+        session(&[], |terminal| {
+            terminal.line("w() { LBUFFER+=2 }; zle -N w; bindkey ^C w")?;
+            terminal.typed("print Q:")?;
+            terminal.key("\x03")?;
+            terminal.key("\r")?;
+            terminal.until("Q:2")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stty_decides_which_key_interrupts() {
+        session(&[], |terminal| {
+            terminal.line("w() { LBUFFER+=2 }; zle -N w; bindkey ^C w ^B w")?;
+            for (setting, interrupt, key) in [
+                ("intr ^C", "\x03", "\x02"),
+                ("intr undef", "", "\x03"),
+                ("intr ^B", "\x02", "\x03"),
+                ("intr ^C -isig", "", "\x03"),
+            ] {
+                terminal.line(&format!("stty {setting}"))?;
+                terminal.typed("print Q:")?;
+                terminal.key(key)?;
+                terminal.key("\r")?;
+                terminal.until("Q:2")?;
+                if !interrupt.is_empty() {
+                    terminal.typed("print N:$((1+1))")?;
+                    terminal.key(interrupt)?;
+                    let text = terminal.until("R> ")?;
+                    assert!(!text.contains("N:2"), "{setting}: {text:?}");
+                }
+            }
+            // Without a signal the key means nothing by itself.
+            terminal.line("bindkey -r ^C")?;
+            terminal.typed("print P:")?;
+            terminal.key("\x03")?;
+            terminal.key("2\r")?;
+            terminal.until("P:2")?;
+            // Quoted, it is text.
+            terminal.typed("print -r -- ${#:-a")?;
+            terminal.key("\x16\x03")?;
+            terminal.key("b}.\r")?;
+            terminal.until("3.")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_program_that_stops_in_a_widget_leaves_the_editor_running() {
+        session(&[], |terminal| {
+            // In the editor ^Z is a key.
+            terminal.widget("print u'':p; /bin/sh -c 'sleep 0.4'; LBUFFER+=$((1+1))")?;
+            terminal.typed("print P:")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\x1a")?;
+            std::thread::sleep(Duration::from_millis(600));
+            terminal.key("\r")?;
+            terminal.until("P:2")?;
+            for stop in [
+                "stty icanon echo susp ^Z </dev/tty; echo u\"\":p; sleep 60",
+                "stty icanon echo </dev/tty; echo u\"\":p; kill -STOP $$; exit 3",
+            ] {
+                terminal.widget(&format!("/bin/sh -c '{stop}'; LBUFFER+=$((1+1))"))?;
+                terminal.typed("print Q:")?;
+                terminal.keys("\x14")?;
+                terminal.until("u:p")?;
+                terminal.key("\x1a")?;
+                std::thread::sleep(Duration::from_millis(300));
+                // The editor reads keys one by one again, and shows them.
+                terminal.key("\x1b[Dx\x7f\x05\r")?;
+                terminal.until("Q:2")?;
+                terminal.line("jobs")?;
+                terminal.until("suspended")?;
+                terminal.line("kill -KILL %1; wait 2>/dev/null; print K:$((1+1))")?;
+                terminal.until("K:2")?;
+            }
+            Ok(())
+        });
+    }
 }
 
 #[cfg(unix)]

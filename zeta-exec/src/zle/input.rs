@@ -10,9 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What a terminal sends in front of a paste.
+const PASTE: &[u8] = b"\x1b[200~";
+
 #[derive(Default)]
 pub(super) struct Decoder {
     queue: VecDeque<u8>,
+    /// A key that came right behind ^C, for the line after this one.
+    behind: Option<u8>,
     macros: usize,
     pub signal_aware: bool,
     /// When a read without a time limit must end for TMOUT.
@@ -47,10 +52,17 @@ impl Terminal for Exhausted {
 impl Decoder {
     /// Take back the bytes not yet read.
     pub fn take_queue(&mut self) -> Vec<u8> {
-        self.queue.drain(..).collect()
+        self.queue.drain(..).chain(self.behind.take()).collect()
+    }
+    /// An aborted line takes the keys along that wait for it. A paste that has
+    /// begun stays one, or the rest of it would be typed as commands.
+    pub fn line_aborted(&mut self) {
+        if !self.queue.iter().zip(PASTE).all(|(a, b)| a == b) {
+            self.queue.clear();
+        }
     }
     pub fn queued(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.behind.is_some())
     }
     pub fn push(&mut self, s: &[u8]) {
         for &b in s.iter().rev() {
@@ -68,7 +80,7 @@ impl Decoder {
         }
     }
     fn read(&mut self, t: &mut impl Terminal, wait: Option<Duration>) -> io::Result<Input> {
-        if let Some(b) = self.queue.pop_front() {
+        if let Some(b) = self.queue.pop_front().or_else(|| self.behind.take()) {
             return Ok(Input::Byte(b));
         }
         let start = Instant::now();
@@ -89,6 +101,10 @@ impl Decoder {
                     if self.signal_aware && wait.is_none_or(|d| start.elapsed() < d) =>
                 {
                     continue;
+                }
+                Ok(Input::Byte(b)) if self.signal_aware && crate::signals::pending() => {
+                    self.behind = Some(b);
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
                 result => break result?,
             }
@@ -282,6 +298,20 @@ mod tests {
         }
         assert!(!d.expand(b"y"));
         assert_eq!(d.queued(), 0);
+    }
+
+    #[test]
+    fn an_aborted_line_drops_its_keys_but_no_paste() {
+        let mut d = Decoder::default();
+        for (keys, left) in [
+            (b"ls\r".as_slice(), 0),
+            (b"\x1b[200~ls\r", 9),
+            (b"\x1b[20", 0),
+        ] {
+            d.push(keys);
+            d.line_aborted();
+            assert_eq!(d.take_queue().len(), left, "{keys:?}");
+        }
     }
 
     #[test]
