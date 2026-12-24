@@ -1217,19 +1217,29 @@ pub(crate) struct Saved {
     pub(super) private: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BindingScope {
+    Local,
+    Hidden,
+    Prefix,
+}
+
 #[derive(Clone)]
 enum Special {
     HiddenPath,
     Seconds(std::time::Instant, f64),
+    SecondsValue(f64),
     Random(Box<Random>),
+    RandomSeed(u32),
+    ArgZero(Vec<u8>),
     OldPwd(Option<PathBuf>),
     Argv(Arc<Vec<Vec<u8>>>),
+    HistorySize(usize),
     Identity(u32),
 }
 
 /// The 15 bits returned by RANDOM on the Linux reference host come from
-/// a lagged additive generator. Keep its state per shell so that a local
-/// RANDOM or a subshell can restore the exact position in the sequence.
+/// a lagged additive generator. Subshells keep their own copy of its state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Random {
     words: [u32; 31],
@@ -1794,16 +1804,60 @@ impl Shell<'_> {
                 Some(Arc::new(self.current(name)))
             },
             environment: self.environment.get(storage).map(OsString::from),
-            special: match name {
-                "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
-                "RANDOM" => Some(Special::Random(Box::new(self.random))),
-                "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
-                "argv" => Some(Special::Argv(self.positional.clone())),
-                _ => self.saved_identity(name).map(Special::Identity),
+            special: if self.variables.get(name).is_some_and(|p| p.hide_special) {
+                None
+            } else {
+                match name {
+                    "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
+                    "RANDOM" => Some(Special::Random(Box::new(self.random))),
+                    "0" => Some(Special::ArgZero(self.argzero.clone())),
+                    "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
+                    "argv" => Some(Special::Argv(self.positional.clone())),
+                    "HISTSIZE" => Some(Special::HistorySize(self.history.settings.size)),
+                    _ => self.saved_identity(name).map(Special::Identity),
+                }
             },
             private: false,
         }
     }
+    /// An unhidden local special or a temporary assignment normally saves the
+    /// value read by the getter. Restoring RANDOM therefore seeds the generator.
+    /// A local SECONDS keeps its original clock, while a prefix saves a reading.
+    pub(super) fn snapshot_binding(&mut self, name: &str, scope: BindingScope) -> Saved {
+        if matches!(scope, BindingScope::Hidden) && path_scalar(name).is_some() {
+            return Saved {
+                parameter: self.variables.shared(name).cloned(),
+                environment: self.environment.get(name).map(OsString::from),
+                special: Some(Special::HiddenPath),
+                private: false,
+            };
+        }
+        let mut saved = self.snapshot(name);
+        let readonly = saved.parameter.as_ref().is_some_and(|p| p.readonly);
+        saved.special = match saved.special {
+            other if matches!(scope, BindingScope::Hidden) => other,
+            Some(Special::Random(_)) => {
+                if readonly && matches!(scope, BindingScope::Prefix) {
+                    None
+                } else {
+                    let seed = self.next_random();
+                    (!readonly).then_some(Special::RandomSeed(seed))
+                }
+            }
+            Some(Special::Seconds(..)) if matches!(scope, BindingScope::Prefix) => {
+                let elapsed = match self.current(name).number {
+                    Numeric::Fixed(_) | Numeric::Scientific(_) => {
+                        self.seconds_offset + self.seconds.elapsed().as_secs_f64()
+                    }
+                    _ => self.elapsed_seconds() as f64,
+                };
+                Some(Special::SecondsValue(elapsed))
+            }
+            other => other,
+        };
+        saved
+    }
+
     pub fn restore_one(&mut self, name: &str, entry: Saved) {
         let identity = match entry.special {
             Some(Special::Identity(id)) => Some(id),
@@ -1826,7 +1880,7 @@ impl Shell<'_> {
             self.restore_identities(identities);
         }
     }
-    fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
+    fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, mut entry: Saved) {
         let storage = if let Some(storage) = path_scalar(&name)
             && !matches!(entry.special, Some(Special::HiddenPath))
         {
@@ -1835,17 +1889,32 @@ impl Shell<'_> {
         } else {
             name
         };
+        let reseeded = matches!(entry.special, Some(Special::RandomSeed(_)));
         match entry.special {
             Some(Special::Seconds(start, offset)) => {
                 self.seconds = start;
                 self.seconds_offset = offset;
             }
+            Some(Special::SecondsValue(value)) => {
+                self.seconds = std::time::Instant::now();
+                self.seconds_offset = value;
+            }
             Some(Special::Random(state)) => self.random = *state,
+            Some(Special::RandomSeed(seed)) => self.random = Random::seeded(seed),
+            Some(Special::ArgZero(value)) => self.argzero = value,
             Some(Special::OldPwd(path)) => self.old_cwd = path,
             Some(Special::Argv(args)) => self.positional = args,
+            Some(Special::HistorySize(size)) => {
+                self.history.settings.size = size;
+                self.history.resize();
+            }
             Some(Special::HiddenPath | Special::Identity(_)) | None => {}
         }
-        if let Some(v) = entry.environment {
+        if reseeded && let Some(p) = entry.parameter.as_mut().filter(|p| p.exported && !p.unset) {
+            let value = self.next_random().to_string();
+            Arc::make_mut(p).data = Data::Scalar(value.as_bytes().into());
+            self.environment.set(&storage, value.as_ref());
+        } else if let Some(v) = entry.environment {
             self.environment.set(&storage, &v);
         } else if self.environment.get(&storage).is_some() {
             self.environment.remove(&storage);
@@ -2140,6 +2209,13 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<()> {
         param.unset = false;
+        if name == "0" && !param.hide_special {
+            self.argzero = param.data.clone().scalar();
+        }
+        if name == "RANDOM" && !param.hide_special && param.exported && !self.current(name).exported
+        {
+            param.data = Data::Scalar(self.next_random().to_string().into_bytes());
+        }
         if param.live && !param.hide_special && self.modules.resolve('p', name) {
             return self.store_table(name, param, fds);
         }
@@ -2184,6 +2260,7 @@ impl Shell<'_> {
         }
         if name == "argv" && !param.hide_special {
             self.positional = Arc::new(param.data.fields());
+            self.variables.remove(name);
             return Ok(());
         }
         let state = &mut *self.state;
@@ -2196,6 +2273,7 @@ impl Shell<'_> {
         if !param.hide_special
             && let Some(storage) = path_scalar(name)
         {
+            self.variables.remove(name);
             let components = param.data.fields();
             if storage == "MANPATH" {
                 let mut upper = self.current(storage);
@@ -2617,6 +2695,7 @@ impl Shell<'_> {
         if name == "argv" {
             return Parameter {
                 data: Data::Array(self.positional.as_ref().clone()),
+                unset: self.variables.get(name).is_some_and(|p| p.unset),
                 ..Default::default()
             };
         }
@@ -2667,6 +2746,9 @@ impl Shell<'_> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| self.imported_or_default(name, self.initial_binding(name)));
+        if name == "0" {
+            p.data = Data::Scalar(self.argzero.clone());
+        }
         if p.number == Numeric::None && special_type(name).is_some_and(SpecialType::numeric) {
             p.number = Numeric::Integer(10);
         }
@@ -3083,6 +3165,7 @@ impl Shell<'_> {
         }
         if index.is_none()
             && let Ok(i) = name.parse::<usize>()
+            && (i != 0 || !self.variables.get(name).is_some_and(|p| p.hide_special))
         {
             let slot = if i == 0 {
                 if self.options.contains_id(opt!("posixargzero")) {
@@ -3105,7 +3188,7 @@ impl Shell<'_> {
             }
             return Ok(());
         }
-        if !identifier(name) {
+        if !identifier(name) && name != "0" {
             if readonly_special(name) {
                 self.abort_expansion();
             }
@@ -3273,6 +3356,20 @@ impl Shell<'_> {
             index = Some(&found);
         }
         let mut param = self.for_update(name)?;
+        if index.is_none()
+            && !param.hide_special
+            && (matches!(name, "pipestatus" | "argv")
+                || self.is_path_tie(name)
+                    && (path_scalar(name).is_some()
+                        || colon_tied_pair(name).is_some_and(|(_, array)| name == array)))
+            && let Data::Scalar(value) = data
+        {
+            data = Data::Array(if value.is_empty() {
+                vec![]
+            } else {
+                vec![value]
+            });
+        }
         if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {
             param.number = Numeric::Integer(10);
             if append && param.numeric_value.is_none() {
@@ -3537,7 +3634,12 @@ impl Shell<'_> {
                         .math(&String::from_utf8_lossy(&data.scalar()))?
                         .integer() as u32;
                     self.random = Random::seeded(seed);
-                    return Ok(());
+                    param.numeric_value = None;
+                    data = Data::Scalar(if param.exported && self.current(name).exported {
+                        self.next_random().to_string().into_bytes()
+                    } else {
+                        Vec::new()
+                    });
                 }
                 // Windows has one user ID and no call to change the others.
                 "UID" | "EUID" | "GID" | "EGID"
@@ -4010,6 +4112,25 @@ fn saved_parameters_and_indexed_reads_hold_the_original_binding() {
         &original,
         sh.variables.shared("items").unwrap()
     ));
+}
+
+#[test]
+fn a_restored_random_export_survives_redeclaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.evaluate(
+        b"RANDOM=417; export RANDOM; f() { local RANDOM; }; f; typeset -g RANDOM",
+        "test",
+        &fds,
+    )
+    .unwrap();
+    // After this script zsh 5.9.3's printenv RANDOM gives 29421.
+    assert_eq!(
+        sh.environment.get("RANDOM"),
+        Some(std::ffi::OsStr::new("29421"))
+    );
 }
 
 #[test]
