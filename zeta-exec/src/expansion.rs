@@ -879,6 +879,7 @@ impl Field {
                             {
                                 return Ok(Some((open, at, values)));
                             }
+                            // Without MULTIBYTE a longer character is no single one.
                             if (multibyte || s.is_ascii())
                                 && let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>())
                             {
@@ -886,7 +887,18 @@ impl Field {
                                     return Err(Fault::error("brace expansion too large"));
                                 }
                                 let mut values: Vec<_> = (lo.min(hi)..=lo.max(hi))
-                                    .map(|c| Field::literal(range_member(c, eight_bit)))
+                                    .map(|c| Field {
+                                        // Control characters are the text
+                                        // zsh shows for them (MB_NICECHAR).
+                                        bytes: match u8::try_from(c) {
+                                            Ok(b) if c.is_control() && !(eight_bit && b >= 128) => {
+                                                range_byte(b)
+                                            }
+                                            _ => c.encode_utf8(&mut [0; 4]).as_bytes().into(),
+                                        },
+                                        keep: true,
+                                        syntax: vec![],
+                                    })
                                     .collect();
                                 if lo > hi {
                                     values.reverse();
@@ -902,7 +914,7 @@ impl Field {
                                 .all(|i| self.syntax.binary_search(i).is_ok())
                         {
                             let mut values: Vec<_> = (a.min(b)..=a.max(b))
-                                .map(|v| Field::literal(range_member(v.into(), eight_bit)))
+                                .map(|v| Field::literal(range_byte(v)))
                                 .collect();
                             if a > b {
                                 values.reverse();
@@ -1222,21 +1234,41 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
     Ok(Some(values))
 }
 
-/// A member of a character range such as `{a..z}`. As in zsh, one that cannot
-/// be printed stands as text that shows it: `^A` and `\n` are two characters.
-fn range_member(c: char, eight_bit: bool) -> Vec<u8> {
-    fn control(c: u8) -> Vec<u8> {
-        match c {
-            b'\n' => b"\\n".into(),
-            b'\t' => b"\\t".into(),
-            _ => visible_byte(c),
-        }
+/// A member of a character range: what nicechar of Src/utils.c gives for it.
+fn range_byte(byte: u8) -> Vec<u8> {
+    match byte {
+        b'\n' => b"\\n".to_vec(),
+        b'\t' => b"\\t".to_vec(),
+        0x89 | 0x8a => [b"\\M-".to_vec(), range_byte(byte & 127)].concat(),
+        _ => visible_byte(byte),
     }
-    match c {
-        '\0'..='\x7f' => control(c as u8),
-        '\u{80}'..='\u{9f}' if !eight_bit => [b"\\M-".into(), control(c as u8 & 127)].concat(),
-        '\u{2028}' | '\u{2029}' if !eight_bit => format!("\\u{:04x}", c as u32).into_bytes(),
-        _ => c.to_string().into_bytes(),
+}
+
+#[cfg(test)]
+#[test]
+fn control_characters_of_a_range_are_visible_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    // Recorded with zsh 5.9.3 on Linux, in C.UTF-8.
+    for (range, want) in [
+        (r"{$'\0'..$'\3'}", "^@ ^A ^B ^C"),
+        (r"{$'\3'..$'\1'}", "^C ^B ^A"),
+        (r"{$'\10'..$'\15'}", r"^H \t \n ^K ^L ^M"),
+        (r"{$'\36'..$'\41'}", "^^ ^_   !"),
+        (r"a{$'\1'..$'\2'}b", "a^Ab a^Bb"),
+        (r"{$'\u7e'..$'\u80'}", r"~ ^? \M-^@"),
+        (r"{$'\u9f'..$'\ua1'}", "\\M-^_ \u{a0} \u{a1}"),
+        (r"{$'\ue0'..$'\ue2'}", "à á â"),
+        ("{'['..'^'}", r"[ \ ] ^"),
+    ] {
+        let words = sh.expand_words(&[range], &fds).unwrap();
+        assert_eq!(
+            String::from_utf8(words.join(&b' ')).unwrap(),
+            want,
+            "{range}"
+        );
     }
 }
 

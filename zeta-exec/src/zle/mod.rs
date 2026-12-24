@@ -369,7 +369,7 @@ impl Redisplay {
             .map_or((left, right), |(l, r)| (l.as_str(), r.as_str()));
         if self.end_list {
             display.finish(term)?;
-            *display = Display::default();
+            *display = Display::repainted();
         }
         if self.trash {
             return display.suspend(term);
@@ -387,7 +387,7 @@ impl Redisplay {
             } else {
                 b"\r"
             })?;
-            *display = Display::default();
+            *display = Display::repainted();
         }
         if !self.listing.is_empty() {
             display.finish(term)?;
@@ -398,7 +398,7 @@ impl Redisplay {
                     .as_bytes(),
             )?;
             term.write(b"\r\n")?;
-            *display = Display::default();
+            *display = Display::repainted();
         }
         {
             key_span!(Regions);

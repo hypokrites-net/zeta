@@ -77,38 +77,30 @@ fn eval_trailing_backslash_reports_empty_command() {
     );
 }
 
-/// Recorded with zsh 5.9.3 under LC_ALL=C.UTF-8. A range of characters gives
-/// what is shown for each of them, a list of characters the characters.
+/// Recorded with zsh 5.9.3 under LC_ALL=C.UTF-8. The basic cases are with
+/// `control_characters_of_a_range_are_visible_text`.
 #[test]
-fn character_ranges_hold_what_is_shown_for_a_control_character() {
+fn options_decide_how_a_character_range_is_shown() {
     for (code, want) in [
         (
             r"r=({$'\1'..$'\2'}); print $#r ${#r[1]}; typeset -p r",
             "2 2\ntypeset -a r=( '^A' '^B' )\n",
         ),
         (
-            r"r=({$'\2'..$'\1'}); typeset -p r",
-            "typeset -a r=( '^B' '^A' )\n",
+            r"print -r -- {$'\u89'..$'\u8b'}",
+            "\\M-\\t \\M-\\n \\M-^K\n",
         ),
         (
-            r"print -r -- {$'\t'..$'\n'}x {$'\C-?'..$'\C-?'} {a..c}",
-            "\\tx \\nx ^? a b c\n",
-        ),
-        (
-            r"r=(a{$'\1'..$'\2'}b{$'\e'..$'\e'}c); typeset -p r",
-            "typeset -a r=( 'a^Ab^[c' 'a^Bb^[c' )\n",
-        ),
-        (
-            r"print -r -- {$'\u88'..$'\u8a'} {$'\u9f'..$'\ua1'}; setopt printeightbit; r=({$'\u9f'..$'\u9f'}); [[ $r == $'\u9f' ]]; print $?",
-            "\\M-^H \\M-\\t \\M-\\n \\M-^_ \u{a0} \u{a1}\n0\n",
+            r"setopt printeightbit; r=({$'\u9f'..$'\u9f'}); [[ $r == $'\u9f' ]]; print $? {$'\1'..$'\1'}",
+            "0 ^A\n",
         ),
         (
             r"setopt braceccl; r=({$'\1'-$'\2'}); print ${#r[1]}; typeset -p r",
             "1\ntypeset -a r=( $'\\C-A' $'\\C-B' )\n",
         ),
         (
-            r"unsetopt multibyte; print -r -- {$'\1'..$'\2'} {$'\x89'..$'\x89'} {$'\xa1'..$'\xa1'}",
-            "^A ^B \\M-\\t \u{a1}\n",
+            r"unsetopt multibyte; print -r -- {$'\1'..$'\2'} {$'\x89'..$'\x89'} {é..ê}",
+            "^A ^B \\M-\\t {é..ê}\n",
         ),
     ] {
         let (status, out, err) = eval(code);

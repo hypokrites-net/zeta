@@ -1930,8 +1930,17 @@ pub(super) struct Display {
     pen: u64,
     /// The line's first paint has reset the attributes (zsh's resetneeded).
     reset: bool,
+    /// The line was on the screen before and is painted anew.
+    repaint: bool,
 }
 impl Display {
+    /// For a line whose place on the screen was cleared or moved.
+    pub(super) fn repainted() -> Self {
+        Self {
+            repaint: true,
+            ..Default::default()
+        }
+    }
     pub(super) fn set_view(&mut self, combining: bool, single_line: bool) {
         self.view.combining = combining;
         self.view.single_line = single_line;
@@ -2255,10 +2264,17 @@ impl Display {
                 self.emit(&mut out, &line[prefix..end]);
             }
             self.note_end(i, end_col, end_col > col);
-            if old_width > metrics.col && metrics.col < next.width {
-                // Clear with no attributes in force (tcoutclear).
+            let fresh = self.repaint && self.last.rows.is_empty();
+            if metrics.col < next.width && (fresh || old_width > metrics.col) {
+                // Clear with no attributes in force (tcoutclear). zsh clears
+                // the rest of a repainted row too. It is blank here, but what
+                // a widget prints next must not look like its last character.
+                // A line's first paint is of the empty line in zsh, so text
+                // that a hook adds before it leaves the attributes on (X04).
                 self.apply(&mut out, 0);
-                out.push_str("\x1b[K");
+                if old_width > metrics.col {
+                    out.push_str("\x1b[K");
+                }
             }
         }
         self.settle(&mut out, next.cursor, &next.rows);
@@ -3365,4 +3381,29 @@ fn highlight_writes_only_attribute_changes_as_zsh() {
             "{regions:?}"
         );
     }
+}
+
+#[test]
+fn a_repainted_row_leaves_no_attributes_for_what_is_printed_next() {
+    let draw = |display: &mut Display, text: &str| {
+        display.set_regions(&[b"1 2 bold".to_vec()]);
+        let mut term = FakeTerm {
+            size: (40, 8),
+            output: Vec::new(),
+        };
+        let chars: Vec<char> = text.chars().collect();
+        display
+            .draw(&mut term, "", "", &chars, chars.len(), "")
+            .unwrap();
+        String::from_utf8(term.output).unwrap()
+    };
+    // zsh 5.9.3 writes the same and a clear to the end of the row.
+    let mut display = Display::repainted();
+    assert_eq!(draw(&mut display, "d/"), "\x1b[0md\x1b[1m/\x1b[0m");
+    // The first paint, and text added to a row that is there, clear nothing.
+    let mut display = Display::default();
+    assert_eq!(draw(&mut display, "d/"), "\x1b[0md\x1b[1m/");
+    let mut display = Display::repainted();
+    draw(&mut display, "");
+    assert_eq!(draw(&mut display, "d/"), "d\x1b[1m/");
 }

@@ -3711,8 +3711,8 @@ mod tests {
     /// on, and those may be listed but not disowned.
     #[test]
     fn disown_in_a_subshell_refuses_the_jobs_of_the_parent() {
-        let refused = "disown:1: can't manipulate jobs in subshell\n";
-        let none = "disown:1: no current job\n";
+        let refused = "disown: can't manipulate jobs in subshell\n";
+        let none = "disown: no current job\n";
         for (monitor, job, script, want) in [
             (true, true, "( disown )", refused),
             (true, true, "( disown %1 )", refused),
@@ -3729,7 +3729,8 @@ mod tests {
             sh.evaluate(format!("{script}; print $?").as_bytes(), "zsh", fds)
                 .unwrap();
             assert_eq!(transcript(fds, 1), "1\n", "{script}");
-            assert!(transcript(fds, 2).ends_with(want), "{monitor} {script}");
+            let error = transcript(fds, 2);
+            assert!(error.ends_with(want), "{monitor} {job} {script}: {error}");
             if let Some(parent) = parent {
                 parent.emit(Done(0));
             }

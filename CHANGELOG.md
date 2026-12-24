@@ -1,5 +1,7 @@
 ## Unreleased
 
+- What a widget prints after a completed folder name is no longer bold: a repainted line leaves no attributes on, as in zsh.
+- Control characters of a character range are visible text, as in zsh: `{$'\1'..$'\3'}` is `^A ^B ^C`.
 - T1979: The Windows suite runner reports the seven D107 cases as inapplicable and flags listed cases that pass. D02glob uses real directory ACLs and checks the results of Windows traverse privileges.
 - T1968: an autoloaded function marked by an absolute path is listed with its folder behind the options (quoted as `${(q)...}`) in `functions`, `functions -u`, and `which`, `whence -v` names its file, and re-evaluating the listing keeps the folder until the function is loaded.
 - T1964: Waiting for a group of jobs preserves their statuses for a later PID wait, and unmonitored subshells see only their own jobs. Failed arithmetic comparisons use the operands' evaluated values, descriptor-only `exec` clears `$_`, scalar-to-array assignment drops export, and `typeset` honors `+H` on module tables and `+p` for declarations.
