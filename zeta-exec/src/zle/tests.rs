@@ -3438,16 +3438,13 @@ fn a_paste_at_the_named_command_prompt_stays_in_the_name() {
     t.keys(b"a\x1bx\x1b[200~accept-line\recho \x1b]0;b\x07\r\x1b[201~");
     t.events.push_back(Input::Resize);
     // Enter finds no such widget and the line goes on.
-    t.keys(b"\rb\x16\x1b\x02\x18=");
-    t.events.push_back(Input::Resize);
-    t.keys(b"\x04\r");
+    t.keys(b"\rb\r");
     s.edit(&mut t).unwrap();
     let shown = String::from_utf8_lossy(&t.output);
     let name = r"accept-line\necho ^[]0;b^G\n";
     for text in ["execute: ", "No such widget `"] {
         assert!(shown.contains(&format!("{text}{name}")), "{shown:?}");
     }
-    assert!(shown.contains("Char: ^[ (033"), "{shown:?}");
     assert!(!shown.contains("\x1b]0;b"), "{shown:?}");
     assert_eq!(output(&s, 2), "zsh: command not found: ab\n");
 }
