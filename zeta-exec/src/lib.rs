@@ -2447,6 +2447,19 @@ impl<'a> Shell<'a> {
         true
     }
 
+    /// Give the next command a console that reads lines, whatever the last one
+    /// did to it. The line editor and zcurses hold it themselves.
+    #[cfg(windows)]
+    pub(crate) fn mend_console(&self) {
+        if self.subshell_level == 0
+            && self.editor.is_none()
+            && self.options.contains_id(opt!("interactive"))
+            && !self.modules.holds_console()
+        {
+            platform::mend_line_input();
+        }
+    }
+
     /// Whether a compound command's lists saw to ERR_EXIT and ERR_RETURN.
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &mut Descriptors) -> bool {
         // What runs in the shell itself starts no job to report on.
@@ -2459,6 +2472,8 @@ impl<'a> Shell<'a> {
             self.finish_single(pipe, cmd, code, fds);
             return checked_in_body;
         }
+        #[cfg(windows)]
+        self.mend_console();
         // Every command passes here: look before resolving a parameter.
         let limited = ["REPORTTIME", "REPORTMEMORY"]
             .iter()

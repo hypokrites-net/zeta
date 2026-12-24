@@ -355,6 +355,10 @@ pub(super) struct Screen {
     display: Option<Arc<Display>>,
 }
 impl Screen {
+    #[cfg(windows)]
+    pub(super) fn holds_console(&self) -> bool {
+        self.console.is_some()
+    }
     pub(super) fn names(&self) -> Data {
         array(self.windows.iter().map(|w| &w.name))
     }

@@ -1258,3 +1258,25 @@ mod jobs {
         );
     }
 }
+
+/// A program that is killed while it takes single keys leaves the terminal so.
+/// On Windows some programs do it when they end as they should.
+#[test]
+fn a_command_reads_lines_again_after_a_program_that_took_single_keys() {
+    session(&[], |terminal| {
+        // The inner shell ends while its line editor has the terminal.
+        std::fs::write(
+            terminal.home.join(".zshrc"),
+            "zle-line-init() { kill -9 $$ }; zle -N zle-line-init\n",
+        )?;
+        for _ in 0..2 {
+            terminal.line("$SHELL_UNDER_TEST -i; print -r -- S:$?.")?;
+            terminal.until("S:137.")?;
+            terminal.line("print u'':p; read x; print -r -- \"<$x>\"")?;
+            terminal.until("u:p")?;
+            terminal.key("abc\r")?;
+            terminal.until("<abc>")?;
+        }
+        Ok(())
+    });
+}

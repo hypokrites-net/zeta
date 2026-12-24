@@ -612,6 +612,12 @@ impl Default for Modules {
     }
 }
 impl Modules {
+    /// Whether zcurses has the console give single keys.
+    #[cfg(windows)]
+    pub(super) fn holds_console(&self) -> bool {
+        self.curses.holds_console()
+    }
+
     pub(super) fn snapshot(&self) -> Snapshot {
         Snapshot {
             loaded: self.loaded,

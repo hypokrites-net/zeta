@@ -2018,6 +2018,30 @@ pub(crate) fn cooked_input(file: &File) -> Option<u32> {
         .then_some(mode)
 }
 
+/// The input mode of the console when it last gave whole lines.
+static LINE_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Programs can leave the console giving single keys. Those of Git for Windows
+/// do, when several of them end at once. Whoever reads a line then waits for an
+/// end that never comes. So bring the last mode back that gave lines.
+pub(crate) fn mend_line_input() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Console::{ENABLE_LINE_INPUT, GetConsoleMode, SetConsoleMode};
+    let mut mode = 0;
+    // SAFETY: the calls fail cleanly when the handle is no console.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        if GetConsoleMode(input, &mut mode) == 0 {
+            return;
+        }
+        if mode & ENABLE_LINE_INPUT != 0 {
+            LINE_MODE.store(mode, Relaxed);
+        } else if LINE_MODE.load(Relaxed) != 0 {
+            SetConsoleMode(input, LINE_MODE.load(Relaxed));
+        }
+    }
+}
+
 /// The console of this process, whatever its descriptors are. A console
 /// without a window, as a service or a build has, belongs to no user.
 pub(crate) fn terminal_input() -> Option<File> {

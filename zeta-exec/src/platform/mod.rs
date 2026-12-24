@@ -210,6 +210,7 @@ pub(crate) use unix::{
 pub(crate) struct ShellTerminal;
 #[cfg(windows)]
 pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTerminal>> {
+    mend_line_input();
     Ok(current_terminal_modes().map(|_| ShellTerminal))
 }
 #[cfg(windows)]
@@ -362,7 +363,8 @@ pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
 pub(crate) use unix::locale_info;
 #[cfg(windows)]
 pub(crate) use windows::{
-    end_programs, hold_launches, locale_info, protect_programs, system_offset, validate_limit,
+    end_programs, hold_launches, locale_info, mend_line_input, protect_programs, system_offset,
+    validate_limit,
 };
 
 pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
