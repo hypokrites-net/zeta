@@ -146,7 +146,7 @@ pub const CASES: &[Case] = &[
             Second("P own; exit"),
             // A stage of a pipeline is a process, however deep it is.
             First(
-                r#"g() { if (( $1 )); then g $(( $1 - 1 )); else clone /dev/null | :; P $pipestatus; fi }; g 400; M end"#,
+                r#"g() { if (( $1 )); then g $(( $1 - 1 )); else clone /dev/null | :; P $pipestatus; fi }; unsetopt monitor; g 400; setopt monitor; M end"#,
             ),
             Wait(&["end.first"]),
         ],
@@ -208,13 +208,13 @@ pub const CASES: &[Case] = &[
             Wait(&["last.first"]),
             // A job that ends at the same time does run it.
             First(
-                "trap 'P both' CHLD; clone /dev/null; (( $! )) || exit; sleep .1 & zselect -t 40; zselect -t 1; trap - CHLD; M both",
+                "trap ': > job' CHLD; clone /dev/null; (( $! )) || exit; sleep .1 & sleep .3; trap - CHLD; M both",
             ),
             Wait(&["both.first"]),
         ],
-        first: "gone 1\n127 0\ngone 1\nboth\n",
+        first: "gone 1\n127 0\ngone 1\n",
         second: "bye 7\n",
-        files: &[("chld", None)],
+        files: &[("chld", None), ("job", Some(""))],
         ..CASE
     },
     Case {
