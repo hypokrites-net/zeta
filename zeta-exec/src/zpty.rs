@@ -1003,7 +1003,11 @@ impl Drop for Session {
         #[cfg(unix)]
         if let Some(child) = state.child.take() {
             let _ = child.signal(1);
-            thread::spawn(move || child.wait());
+            let reaper = jobs::Reaper::new();
+            thread::spawn(move || {
+                let _reaper = reaper;
+                child.wait()
+            });
         }
         if let Some(console) = state.console.take() {
             thread::spawn(move || drop(console));

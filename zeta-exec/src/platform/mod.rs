@@ -119,9 +119,16 @@ pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(unix)]
+pub(crate) use unix::stack_left;
+#[cfg(unix)]
 pub(crate) use unix::{
     apply_deferred_terminal_modes, defer_terminal_modes, take_deferred_terminal_modes,
 };
+/// Only a copy of the process needs to know.
+#[cfg(windows)]
+pub(crate) fn stack_left() -> usize {
+    0
+}
 /// Give the tty the user's own modes before a builtin reads it or saves them.
 pub(crate) fn user_terminal_modes() {
     #[cfg(unix)]
@@ -129,10 +136,13 @@ pub(crate) fn user_terminal_modes() {
 }
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
-#[cfg(target_os = "linux")]
-pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
-pub(crate) use unix::{primary_group, sync_files};
+pub(crate) use unix::{
+    child_ended, enter_terminal, fork_session, open_terminal, primary_group, reap_copies,
+    sync_files,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{get_limit, set_limit};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
@@ -888,6 +898,32 @@ pub fn drive_pty_with_args<T>(
     )?;
     let result = drive(reader, &mut writer);
     finish_driver(&child, writer, result, std::time::Duration::from_secs(5))
+}
+
+/// A terminal that no process has yet, for the driver of a shell that makes a
+/// copy of itself. It hangs up when this is dropped.
+#[cfg(all(unix, feature = "pty-driver"))]
+pub struct SpareTerminal {
+    pub path: PathBuf,
+    /// What the terminal shows, and what is typed.
+    pub screen: File,
+    pub keys: File,
+    // The terminal keeps its modes, and reading the screen waits.
+    _line: File,
+}
+#[cfg(all(unix, feature = "pty-driver"))]
+impl SpareTerminal {
+    pub fn open() -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let (line, screen, keys) = Pty::open_sized(true, 120, 30)?;
+        let path = PathBuf::from(OsStr::from_bytes(line.0.as_bytes()));
+        Ok(Self {
+            _line: open_terminal(&path)?,
+            path,
+            screen,
+            keys,
+        })
+    }
 }
 
 #[cfg(feature = "pty-driver")]

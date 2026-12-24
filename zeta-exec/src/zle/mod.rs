@@ -3058,7 +3058,7 @@ impl Interactive {
             if cwd.as_ref().is_some_and(|path| *path != self.shell.cwd) {
                 integration.directory(term, &self.shell.cwd)?;
             }
-            if started {
+            if started && !self.shell.without_terminal {
                 term.write(b"\x1b]133;D\x1b\\")?;
             }
             match submitted? {
@@ -3072,7 +3072,7 @@ impl Interactive {
                 InputResult::Complete => {}
             }
             pre.clear();
-            if e.result == Outcome::Eof {
+            if e.result == Outcome::Eof || self.shell.without_terminal {
                 break;
             }
         }

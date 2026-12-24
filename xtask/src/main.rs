@@ -4,6 +4,8 @@ mod operator_bench;
 mod plugins;
 mod runner;
 mod terminal;
+#[cfg(unix)]
+mod two_terminals;
 use std::{
     env,
     ffi::OsString,
@@ -63,6 +65,7 @@ enum Oracle {
     Exec(Option<PathBuf>),
     ExecCorpus,
     Suites { compare: bool, names: Vec<String> },
+    Terminals { compare: bool },
 }
 
 impl Oracle {
@@ -83,6 +86,10 @@ impl Oracle {
             [cmd, flag] if cmd == "bench" && flag == "--plugins" => Ok(Self::PluginBench),
             [cmd] if cmd == "bench" => Ok(Self::Bench),
             [cmd] if cmd == "keybench" => Ok(Self::Keybench),
+            [cmd] if cmd == "terminals" => Ok(Self::Terminals { compare: false }),
+            [cmd, flag] if cmd == "terminals" && flag == "--oracle" => {
+                Ok(Self::Terminals { compare: true })
+            }
             [cmd] if cmd == "plugins" => Ok(Self::Plugins),
             [cmd, flag] if cmd == "plugins" && flag == "--zshrc" => {
                 Ok(Self::PluginStartup { compare: false })
@@ -104,7 +111,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
+                "usage: cargo run -p xtask -- {bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | terminals [--oracle] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }
@@ -132,9 +139,40 @@ fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
     }
     Ok(target.join("debug"))
 }
+/// A shell and its copy on two terminals.
+#[cfg(unix)]
+fn terminals(compare: bool) -> io::Result<bool> {
+    let shell = if compare {
+        env::var_os("ZETA_ORACLE_ZSH").map_or_else(|| "zsh".into(), PathBuf::from)
+    } else {
+        build_bins(false)?.join("zeta")
+    };
+    let mut ok = true;
+    for case in two_terminals::CASES {
+        if compare && case.differs {
+            // It could leave zsh waiting for what never comes.
+            println!("{}: not run, zsh differs as documented", case.name);
+            continue;
+        }
+        match two_terminals::run(&shell, case) {
+            Ok(()) => println!("{}: ok", case.name),
+            Err(error) => {
+                println!("{}: FAILED\n{error}", case.name);
+                ok = false;
+            }
+        }
+    }
+    Ok(ok)
+}
+#[cfg(not(unix))]
+fn terminals(_: bool) -> io::Result<bool> {
+    Err(io::Error::other("clone needs a Unix system"))
+}
+
 fn oracle(mode: Oracle) -> io::Result<bool> {
     let chunks = match &mode {
         Oracle::Suites { compare, names } => return terminal::run(*compare, names),
+        Oracle::Terminals { compare } => return terminals(*compare),
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
         Oracle::Plugins => return plugins::run(),

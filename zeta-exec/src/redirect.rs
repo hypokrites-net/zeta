@@ -25,10 +25,17 @@ struct Relay {
     endpoint: Weak<File>,
     outputs: Option<mpsc::Sender<Arc<File>>>,
     worker: thread::JoinHandle<io::Result<()>>,
+    process: u32,
 }
 
 impl Relay {
     fn join(self) -> io::Result<()> {
+        if self.process != std::process::id() {
+            // In the copy that `clone` made. The thread stayed in the first
+            // shell, which waits for it.
+            std::mem::forget(self.worker);
+            return Ok(());
+        }
         self.worker.join().expect("descriptor relay panicked")
     }
 }
@@ -54,6 +61,7 @@ impl PendingRelays {
             endpoint: Weak::new(),
             outputs: None,
             worker: thread::spawn(worker),
+            process: std::process::id(),
         }])
     }
 }
@@ -283,6 +291,7 @@ impl Redirections {
             endpoint: Arc::downgrade(&endpoint),
             outputs: None,
             worker,
+            process: std::process::id(),
         });
         Ok(endpoint)
     }
@@ -516,6 +525,7 @@ impl Redirections {
             endpoint: Arc::downgrade(&endpoint),
             outputs: Some(send),
             worker,
+            process: std::process::id(),
         });
         Ok(endpoint)
     }
@@ -580,6 +590,7 @@ impl Redirections {
                         endpoint: Arc::downgrade(&endpoint),
                         outputs: None,
                         worker,
+                        process: std::process::id(),
                     });
                     endpoint
                 }

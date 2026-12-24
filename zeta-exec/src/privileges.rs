@@ -119,7 +119,7 @@ impl Username {
 }
 
 /// A system error as zsh's %e prints it.
-fn error_words(error: &io::Error) -> String {
+pub(super) fn error_words(error: &io::Error) -> String {
     let text = system_text(error);
     // EIO: "I/O error" keeps its capital.
     if error.raw_os_error() == Some(5) {
@@ -353,7 +353,9 @@ impl Shell<'_> {
                 .iter()
                 .any(|name| pipeline.source.contains(name))
         };
-        if !ids.rights() && !assigns() {
+        // A copy of the shell cannot take the threads of the others along.
+        let clones = self.modules.available('b', "clone");
+        if !ids.rights() && !assigns() && !clones {
             return None;
         }
         #[cfg(target_os = "linux")]
@@ -362,12 +364,30 @@ impl Shell<'_> {
         if self.isolation == Isolation::Contained {
             self.isolate();
         }
-        ids.alone(self.threads()).then_some(ids)
+        let alone = if clones {
+            self.wait_until_alone(&*ids)
+        } else {
+            ids.alone(self.threads())
+        };
+        alone.then_some(ids)
+    }
+
+    /// Wait until a scan of PATH in the background is over, so that nothing but
+    /// this evaluation runs in the process. False if that takes too long.
+    pub(super) fn wait_until_alone(&self, ids: &dyn Credentials) -> bool {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        while !ids.alone(self.threads()) {
+            if start.elapsed() > PATIENCE {
+                return false;
+            }
+        }
+        true
     }
 
     /// The other threads of the process that evaluate nothing: they copy a
     /// pipe, wait for a job, or wait until this one has done its part.
-    fn threads(&self) -> usize {
+    pub(super) fn threads(&self) -> usize {
         self.helpers + self.crossed + self.persistent_relays.count() + jobs::reapers()
     }
 
@@ -404,7 +424,7 @@ impl Shell<'_> {
     /// Make sure that a change of the IDs reaches this shell alone. A subshell
     /// goes on in a process of its own, where zsh would have forked before.
     /// Returns false if others would share the change.
-    fn isolate(&mut self) -> bool {
+    pub(super) fn isolate(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         self.finish_standby_launches();
         let Some(ids) = self.credentials.clone() else {
@@ -478,15 +498,20 @@ impl Shell<'_> {
     /// traps that a subshell does not have.
     fn own_process(&mut self) {
         self.isolation = Isolation::Own;
-        (self.helpers, self.crossed) = (0, 0);
-        jobs::forget_reapers();
-        // Nobody here can wait for the threads behind them.
-        std::mem::forget(std::mem::take(&mut self.persistent_relays));
+        self.leave_threads();
         #[cfg(unix)]
         {
             self.own_signals();
             self.jobs.leave_to_parent();
         }
+    }
+
+    /// After a fork: this thread is the only one.
+    pub(super) fn leave_threads(&mut self) {
+        (self.helpers, self.crossed, self.stacked) = (0, 0, 0);
+        jobs::forget_reapers();
+        // Nobody here can wait for the threads behind them.
+        std::mem::forget(std::mem::take(&mut self.persistent_relays));
     }
 
     fn credentials_change(&mut self) {

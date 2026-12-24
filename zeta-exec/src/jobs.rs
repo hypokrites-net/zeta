@@ -17,10 +17,10 @@ mod pipeline;
 mod standby;
 #[cfg(windows)]
 pub(super) use standby::LaunchingSubstitution;
-#[cfg(target_os = "linux")]
-pub(super) use standby::StandbyLaunches;
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) use standby::{STANDBY_POOL, Standby};
+#[cfg(target_os = "linux")]
+pub(super) use standby::{StandbyLaunches, forget_retired, reap_retired};
 
 const ASYNC_SUBSTITUTION: u8 = 5;
 #[cfg(any(windows, target_os = "linux"))]
@@ -964,9 +964,9 @@ pub(super) fn reapers() -> usize {
 pub(super) fn forget_reapers() {
     REAPERS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-struct Reaper;
+pub(super) struct Reaper;
 impl Reaper {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         REAPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self
     }
@@ -1105,6 +1105,20 @@ impl Table {
                 ..Self::default()
             };
         }
+    }
+
+    /// After a fork: the jobs stay with the other process alone. Dropping one
+    /// would wait for it or close what it reads.
+    #[cfg(unix)]
+    pub(super) fn forget(&mut self) {
+        let subshell = self.subshell;
+        std::mem::forget(std::mem::replace(
+            self,
+            Self {
+                subshell,
+                ..Self::default()
+            },
+        ));
     }
 
     /// After a fork: the jobs keep the state they had.
@@ -2400,6 +2414,8 @@ impl Shell<'_> {
         }
     }
     pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
+        #[cfg(unix)]
+        crate::signals::collect_quietly();
         self.report_jobs(fds, true);
     }
     fn report_jobs(&mut self, fds: &Descriptors, retire: bool) {
@@ -3537,6 +3553,32 @@ mod tests {
             session.shell.options.insert(opt);
         }
         session
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_of_the_shell_forgets_what_the_first_one_started() {
+        let mut session = monitored_session();
+        let sh = &mut session.shell;
+        let children = [
+            Simulated::insert(&mut sh.jobs, 71, "job", None),
+            Simulated::insert(&mut sh.substitutions, 72, "in", None),
+            Simulated::insert(&mut sh.output_substitutions, 73, "out", None),
+        ];
+        sh.worker = Some(PathBuf::from("zeta"));
+        sh.owns_process = true;
+        let (standby, _launch) = sh.plan_standby(&Descriptors::new()).unwrap();
+        sh.standby.push_back(Arc::new(standby));
+        sh.pipeline_result = Some(Arc::new(crate::tests::tempfile().unwrap()));
+        sh.leave_first_shell();
+        assert_eq!(sh.jobs.count(), 0);
+        assert_eq!(sh.substitutions.count(), 0);
+        assert_eq!(sh.output_substitutions.count(), 0);
+        assert!(sh.standby.is_empty() && sh.pipeline_result.is_none());
+        // Nobody waited for one of them or sent it a signal.
+        for child in children {
+            assert!(child.trace.lock().unwrap().is_empty());
+        }
     }
 
     #[cfg(unix)]

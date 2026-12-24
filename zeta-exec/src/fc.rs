@@ -571,7 +571,13 @@ impl Shell<'_> {
             command.extend(expansion::quote_bytes(
                 temp.path().as_os_str().as_encoded_bytes(),
             ));
-            let status = self.evaluate(&command, self.name, fds)?;
+            let process = std::process::id();
+            let status = self.evaluate(&command, self.name, fds);
+            if std::process::id() != process {
+                // After `clone`: the first shell removes the file.
+                temp.disable_cleanup(true);
+            }
+            let status = status?;
             if status != 0 {
                 return Ok(status);
             }
