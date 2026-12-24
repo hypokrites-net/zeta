@@ -600,6 +600,14 @@ mod editor {
             );
             terminal.line("print A:$v:$ZLE_VARED_ABORTED.")?;
             terminal.until("A:foo:foobar.")?;
+            // So does the key that breaks off, but that is no failure.
+            terminal.line("v=foo; vared v; print N:$((1+1))")?;
+            terminal.until("foo")?;
+            terminal.until("foo")?;
+            terminal.key("\x07")?;
+            let mut text = terminal.until("R> ")?;
+            text.push_str(&terminal.status()?);
+            assert!(!text.contains("N:2") && text.ends_with("st=0"), "{text:?}");
             Ok(())
         });
     }
@@ -685,6 +693,9 @@ mod editor {
             terminal.until("D:2")?;
             terminal.line("read -u $fd x; print E:$x.")?;
             terminal.until("E:D:2.")?;
+            // A shell with a running job would not leave at once.
+            terminal.line("wait; print W:$((1+1))")?;
+            terminal.until("W:2")?;
             Ok(())
         });
     }
