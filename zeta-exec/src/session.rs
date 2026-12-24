@@ -1229,6 +1229,25 @@ impl Interactive {
         if script.list.is_empty() {
             return Ok(InputResult::Complete);
         }
+        // zsh asks about a word while it reads the line. The history and the
+        // hooks get the line as it is after that.
+        let mut line = line.clone();
+        let mut answer = correction::Answer::Keep;
+        if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
+        {
+            answer = candidates.correct(sh, &mut script.list, &source, &mut line, &self.fds)?;
+        }
+        match answer {
+            correction::Answer::Interrupt => {
+                if matches!(sh.jump.take(), Some(Jump::Exit | Jump::ExpansionExit)) {
+                    return Ok(InputResult::Exit);
+                }
+                sh.last = 130;
+                return Ok(InputResult::Complete);
+            }
+            correction::Answer::Edit => return Ok(InputResult::Recall(line)),
+            _ => {}
+        }
         let line = if sh.options.contains_id(opt!("histallowclobber")) {
             std::borrow::Cow::Owned(history::allow_clobber(&line))
         } else {
@@ -1249,9 +1268,9 @@ impl Interactive {
         if changed {
             display(Some(&line))?;
         }
-        if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
-        {
-            candidates.correct(sh, &mut script.list, &self.fds)?;
+        if answer == correction::Answer::Abandon {
+            sh.append_timed_history(&self.fds);
+            return Ok(InputResult::Complete);
         }
         display(None)?;
         let revision = sh.fd_revision;

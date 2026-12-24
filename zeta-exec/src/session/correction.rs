@@ -2,7 +2,12 @@
 // Follows zsh Src/utils.c (spckword and spdist). Paul Falstad's notice applies.
 // See THIRD-PARTY-NOTICES.md.
 use super::*;
-use std::{cell::OnceCell, collections::BTreeSet, io::Read};
+use std::{
+    cell::OnceCell,
+    collections::BTreeSet,
+    io::{IsTerminal, Read},
+};
+use zle::{Console, Input, Terminal};
 
 // Keep accepted spellings alive for the parsed command. Only replace literal
 // words, so a directory entry cannot introduce shell syntax or expansions.
@@ -103,7 +108,12 @@ fn distance(name: &[char], typed: &[char], threshold: usize, dvorak: bool) -> us
     TOO_FAR
 }
 
-fn nearest<'n>(names: &'n BTreeSet<String>, typed: &str, dvorak: bool) -> Option<&'n String> {
+fn nearest<'n>(
+    names: &'n BTreeSet<String>,
+    typed: &str,
+    dvorak: bool,
+    mut ignored: impl FnMut(&str) -> bool,
+) -> Option<&'n String> {
     let letters: Vec<_> = typed.chars().collect();
     let threshold = typed.len() / 4 + 1;
     names
@@ -112,27 +122,157 @@ fn nearest<'n>(names: &'n BTreeSet<String>, typed: &str, dvorak: bool) -> Option
             let name_letters: Vec<_> = name.chars().collect();
             (distance(&name_letters, &letters, threshold, dvorak), name)
         })
-        .filter(|(far, _)| *far <= 100)
+        .filter(|(far, name)| *far <= 100 && !ignored(name))
         .min_by_key(|(far, _)| *far)
         .map(|(_, name)| name)
 }
 
-fn confirm(fds: &Descriptors, old: &str, new: &str) -> io::Result<bool> {
+/// What becomes of the line after a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    Correct,
+    Keep,
+    /// `a`: the line goes into the history and does not run.
+    Abandon,
+    /// `e`: the line comes back into the editor.
+    Edit,
+    /// ^C, or the terminal has gone.
+    Interrupt,
+}
+
+impl Answer {
+    /// None for a key that answers nothing.
+    fn from_key(key: u8) -> Option<Self> {
+        Some(match key {
+            b'y' | b'Y' => Self::Correct,
+            b'n' | b'N' | b'\r' | b'\n' => Self::Keep,
+            b'a' => Self::Abandon,
+            b'e' => Self::Edit,
+            _ => return None,
+        })
+    }
+}
+
+/// Ask at the terminal. One key answers. Any other but `nyae` and Enter rings.
+/// `interrupted` is asked at ^C, and between the keys because ^C can come as a
+/// signal.
+fn ask(
+    term: &mut dyn Terminal,
+    question: &str,
+    beep: bool,
+    mut interrupted: impl FnMut(bool) -> bool,
+) -> io::Result<Answer> {
+    // What is typed already is for the next line and answers nothing.
+    let (buffered, arrived) = term.pending_input();
+    if buffered.saturating_add(arrived()) != 0 {
+        return Ok(Answer::Keep);
+    }
+    let bell = if beep { b"\x07".as_slice() } else { b"" };
+    term.bracketed_paste(false);
+    term.enter()?;
+    term.write(question.as_bytes())?;
+    term.write(bell)?;
+    let answer = loop {
+        let key = term.read(Some(std::time::Duration::from_millis(100)))?;
+        if interrupted(key == Input::Byte(3)) || key == Input::Eof {
+            break Answer::Interrupt;
+        }
+        if let Input::Byte(key) = key {
+            match Answer::from_key(key) {
+                Some(answer) => break answer,
+                None => term.write(bell)?,
+            }
+        }
+    };
+    term.write(match answer {
+        Answer::Correct => b"y\r\n",
+        Answer::Keep => b"n\r\n",
+        Answer::Abandon => b"a\r\n",
+        Answer::Edit => b"e\r\n",
+        Answer::Interrupt => b"\r\n",
+    })?;
+    term.restore()?;
+    Ok(answer)
+}
+
+/// Where the input is no terminal, a line that starts with the key answers.
+fn read_answer(fds: &Descriptors, question: &str) -> io::Result<Answer> {
     let mut input = platform::file(fds, 0)?;
-    write!(
-        platform::file(fds, 2)?,
-        "zsh: correct '{old}' to '{new}' [yn]? "
-    )?;
+    write!(platform::file(fds, 2)?, "{question}")?;
     let mut byte = [0];
     if input.read(&mut byte)? == 0 {
-        return Ok(false);
+        return Ok(Answer::Keep);
     }
-    let yes = matches!(byte[0], b'y' | b'Y');
+    let answer = Answer::from_key(byte[0]).unwrap_or(Answer::Keep);
     while byte[0] != b'\n' && input.read(&mut byte)? != 0 {}
-    Ok(yes)
+    Ok(answer)
+}
+
+/// Put `new` in the place of the word `old` of a line, at `at` or else at the
+/// next place from `from` on. The value is where the line goes on.
+fn replace_word(line: &mut Vec<u8>, at: Option<usize>, from: usize, old: &str, new: &str) -> usize {
+    let part = |b: &u8| b.is_ascii_alphanumeric() || *b >= 0x80 || b"_-./".contains(b);
+    let (old, new) = (old.as_bytes(), new.as_bytes());
+    let place = at
+        .filter(|&at| line[at.min(line.len())..].starts_with(old))
+        .or_else(|| {
+            // An alias is in the way. The word need not be in the line.
+            (from..line.len()).find(|&at| {
+                line[at..].starts_with(old)
+                    && !line[..at].last().is_some_and(part)
+                    && !line.get(at + old.len()).is_some_and(part)
+            })
+        });
+    let Some(place) = place else {
+        return from;
+    };
+    line.splice(place..place + old.len(), new.iter().copied());
+    place + new.len()
 }
 
 impl Shell<'_> {
+    /// Ask whether `new` was meant (SPROMPT).
+    fn ask_for_word(&mut self, old: &str, new: &str, fds: &Descriptors) -> io::Result<Answer> {
+        let mut text = String::new();
+        let prompt = self.get("SPROMPT").map(|p| p.scalar().to_vec());
+        let prompt = String::from_utf8_lossy(prompt.as_deref().unwrap_or_default());
+        let mut chars = prompt.chars();
+        while let Some(c) = chars.next() {
+            // Neither word has a character that means something in a prompt.
+            match (c, (c == '%').then(|| chars.next()).flatten()) {
+                (_, Some('R')) => text.push_str(old),
+                (_, Some('r')) => text.push_str(new),
+                (c, next) => {
+                    text.push(c);
+                    text.extend(next);
+                }
+            }
+        }
+        let question = self.expand_prompt(text, fds);
+        if platform::file(fds, 0).is_ok_and(|input| input.is_terminal()) {
+            #[cfg(windows)]
+            self.mend_console();
+            let beep = self.options.contains_id(opt!("beep"));
+            return ask(&mut Console::default(), &question, beep, |key| {
+                if key {
+                    self.interrupt_key(fds);
+                } else if self.interrupt_waits() {
+                    self.pending_signals(fds);
+                }
+                self.jump.is_some()
+            });
+        }
+        read_answer(fds, &question)
+    }
+
+    /// The names that CORRECT_IGNORE or CORRECT_IGNORE_FILE leaves out.
+    fn uncorrected(&mut self, parameter: &str, name: &str, fds: &Descriptors) -> bool {
+        self.get(parameter).is_some_and(|pattern| {
+            self.match_pattern_source(&pattern.scalar(), name.as_bytes(), fds)
+                .unwrap_or(false)
+        })
+    }
+
     /// ZLE applies the correction without the interactive shell's confirmation.
     pub(crate) fn spelling_candidate(&self, typed: &str, command: bool) -> Option<String> {
         if typed.len() > 256 {
@@ -148,7 +288,7 @@ impl Shell<'_> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            return nearest(&names, parameter, dvorak)
+            return nearest(&names, parameter, dvorak, |_| false)
                 .filter(|n| *n != parameter)
                 .map(|n| format!("${n}"));
         }
@@ -181,7 +321,7 @@ impl Shell<'_> {
                         .filter_map(|e| e.file_name().into_string().ok())
                         .filter(|s| literal(s) && s != "." && s != "..")
                         .collect();
-                    nearest(&names, part, dvorak)?.clone()
+                    nearest(&names, part, dvorak, |_| false)?.clone()
                 };
                 dir.push(&next);
                 result.push(next);
@@ -205,7 +345,7 @@ impl Shell<'_> {
                     .map(str::to_owned),
             );
         }
-        nearest(&names, typed, dvorak)
+        nearest(&names, typed, dvorak, |_| false)
             .filter(|s| *s != typed)
             .cloned()
     }
@@ -244,16 +384,24 @@ impl Candidates {
         })
     }
 
+    /// Ask about the words of `source` that name nothing. `line` is what was
+    /// typed for it, and gets the corrections too. The answer is the last one:
+    /// after another than yes or no nothing more is asked.
     pub(super) fn correct<'a>(
         &'a self,
-        sh: &Shell<'_>,
+        sh: &mut Shell<'_>,
         list: &mut List<'a>,
+        source: &str,
+        line: &mut Vec<u8>,
         fds: &Descriptors,
-    ) -> io::Result<()> {
+    ) -> io::Result<Answer> {
         let all = sh.options.contains_id(opt!("correctall"));
         if !all && !sh.options.contains_id(opt!("correct")) {
-            return Ok(());
+            return Ok(Answer::Keep);
         }
+        let as_typed = source.as_bytes().trim_ascii_end() == line.trim_ascii_end();
+        // How much longer the line has become, and where to look on in it.
+        let (mut longer, mut from) = (0, 0);
         // Visit compound commands in input order, once even for loop bodies.
         let mut pending = Vec::new();
         push_list(&mut pending, list);
@@ -266,14 +414,15 @@ impl Candidates {
                             && p.replace("\\\n", "") == "nocorrect"
                         {
                             // Leave the options visible and unchanged.
-                            return Ok(());
+                            return Ok(Answer::Keep);
                         }
                         let Part::Word(word) = part else { continue };
                         let command = std::mem::take(&mut head);
                         if !command && !all {
                             break;
                         }
-                        if !literal(word) {
+                        // A name of one letter is never taken for another.
+                        if !literal(word) || word.len() < 2 || *word == "in" {
                             continue;
                         }
                         let names = if command {
@@ -281,12 +430,30 @@ impl Candidates {
                         } else {
                             self.files(sh)
                         };
-                        if !names.contains(*word)
-                            && let Some(new) =
-                                nearest(names, word, sh.options.contains_id(opt!("dvorak")))
-                            && confirm(fds, word, new)?
-                        {
-                            *word = new;
+                        if names.contains(*word) || command && sh.cwd.join(&**word).exists() {
+                            continue;
+                        }
+                        let parameter = match command {
+                            true => "CORRECT_IGNORE",
+                            false => "CORRECT_IGNORE_FILE",
+                        };
+                        let dvorak = sh.options.contains_id(opt!("dvorak"));
+                        let ignored = |name: &str| sh.uncorrected(parameter, name, fds);
+                        let Some(new) = nearest(names, word, dvorak, ignored) else {
+                            continue;
+                        };
+                        match sh.ask_for_word(word, new, fds)? {
+                            Answer::Correct => {
+                                let at = (word.as_ptr() as usize)
+                                    .checked_sub(source.as_ptr() as usize)
+                                    .and_then(|at| at.checked_add_signed(longer))
+                                    .filter(|_| as_typed);
+                                from = replace_word(line, at, from, word, new);
+                                longer += new.len() as isize - word.len() as isize;
+                                *word = new;
+                            }
+                            Answer::Keep => {}
+                            answer => return Ok(answer),
                         }
                     }
                 }
@@ -327,7 +494,7 @@ impl Candidates {
                 Form::Function { .. } | Form::Time(None) | Form::Arithmetic(_) | Form::Test(_) => {}
             }
         }
-        Ok(())
+        Ok(Answer::Keep)
     }
 }
 
@@ -358,7 +525,7 @@ mod tests {
             ("prnit", true, true),
         ] {
             for (layout, found) in [(false, qwerty), (true, dvorak)] {
-                let got = nearest(&names, typed, layout).map(String::as_str);
+                let got = nearest(&names, typed, layout, |_| false).map(String::as_str);
                 assert_eq!(got, found.then_some("print"), "{typed} {layout}");
             }
         }

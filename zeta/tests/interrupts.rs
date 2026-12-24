@@ -1280,3 +1280,96 @@ fn a_command_reads_lines_again_after_a_program_that_took_single_keys() {
         Ok(())
     });
 }
+
+/// CORRECT asks about a word that names nothing. The history and preexec get
+/// the line as it is after the answer.
+#[test]
+fn one_key_answers_the_question_of_correct() {
+    session(&[], |terminal| {
+        terminal.line(
+            "setopt correct histignorespace; SPROMPT='%R for %r? '; \
+             preexec() { print -r -- \"P<$1>\" }; print u'':p",
+        )?;
+        terminal.until("u:p")?;
+        let ask = |terminal: &mut Terminal, line: &str, key: &str| {
+            terminal.until("R> ")?;
+            terminal.line(line)?;
+            terminal.until("prnit for print? ")?;
+            terminal.key(key)
+        };
+        ask(terminal, "prnit A:$((1+1))", "y")?;
+        terminal.until("P<print A:$((1+1))>")?;
+        terminal.until("A:2")?;
+        // A key that is no answer rings. Enter is a no.
+        ask(terminal, "prnit B", "x")?;
+        terminal.until("\x07")?;
+        terminal.key("\r")?;
+        terminal.until("P<prnit B>")?;
+        terminal.until("command not found: prnit")?;
+        // The line is kept and does not run.
+        ask(terminal, "prnit C", "a")?;
+        assert!(!terminal.until("R> ")?.contains("P<"));
+        // The line is dropped.
+        terminal.line("prnit D")?;
+        terminal.until("prnit for print? ")?;
+        terminal.key("\x03")?;
+        assert!(!terminal.until("R> ")?.contains("P<"));
+        terminal.line(" print -r -- s''t=$?.")?;
+        terminal.until("st=130.")?;
+        // The line comes back with what was corrected before.
+        ask(terminal, "prnit E; prnit F", "y")?;
+        terminal.until("prnit for print? ")?;
+        terminal.key("e")?;
+        terminal.until("R> ")?;
+        terminal.key("\r")?;
+        terminal.until("prnit for print? ")?;
+        terminal.key("y")?;
+        terminal.until("P<print E; print F>")?;
+        terminal.until("R> ")?;
+        terminal.line(" fc -ln 3")?;
+        terminal.until("print A:$((1+1))\r\nprnit B\r\nprnit C\r\nprint E; print F\r\n")?;
+        Ok(())
+    });
+}
+
+#[test]
+fn the_question_of_correct_follows_its_parameters() {
+    session(&[], |terminal| {
+        terminal.line(
+            "setopt correct_all; alias go='print A' ga='print B;'; print -n >nowhere; \
+             SPROMPT='%%R${:-+}%R%(?.-.+)%r? '; print u'':p",
+        )?;
+        terminal.until("u:p")?;
+        // Where an alias stands before the word it is still found in the line.
+        terminal.line("go 1; ga prnit 2 nowhere")?;
+        terminal.until("%R${:-+}prnit-print? ")?;
+        terminal.key("Y")?;
+        terminal.until("B\r\n2 nowhere\r\n")?;
+        terminal.line("fc -ln -1; setopt promptsubst")?;
+        terminal.until("go 1; ga print 2 nowhere")?;
+        terminal.line("print nowhree")?;
+        terminal.until("%R+nowhree-nowhere? ")?;
+        terminal.key("y")?;
+        terminal.until("nowhere\r\n")?;
+        // Names that must not be offered, and a name of one letter.
+        terminal.line("CORRECT_IGNORE='pr*' CORRECT_IGNORE_FILE='n*'; path=(); a() { : }")?;
+        terminal.line("prnit nowhree; b; print u'':p")?;
+        let text = terminal.until("u:p")?;
+        assert!(!text.contains("? \x07"), "{text:?}");
+        Ok(())
+    });
+}
+
+/// Who types on without reading the question has not answered it.
+#[test]
+fn a_line_typed_ahead_does_not_answer_the_question_of_correct() {
+    session(&[], |terminal| {
+        terminal.line("setopt correct; SPROMPT='%R for %r? '; print u'':p; read x")?;
+        terminal.until("u:p")?;
+        terminal.key("\rprnit A\ryes=N:; print $yes$((1+1))\r")?;
+        let text = terminal.until("N:2")?;
+        assert!(!text.contains("prnit for print? "), "{text:?}");
+        assert!(text.contains("command not found: prnit"), "{text:?}");
+        Ok(())
+    });
+}
