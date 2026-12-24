@@ -52,6 +52,8 @@ struct Specs {
     actions: Vec<(String, String, String)>,
     has_positional: bool,
     single: Option<&'static str>,
+    /// The word holds every option of one letter that is left.
+    complete: bool,
     ignored: usize,
     range: Option<std::ops::Range<usize>>,
     line: Vec<Vec<u8>>,
@@ -389,8 +391,9 @@ impl Shell<'_> {
                 Ok(0)
             }
             (b'R', [tag]) => Ok(i32::from(!t.sets.front().is_some_and(|s| {
-                s.iter()
-                    .any(|x| x.split(|&b| b == b':').next() == Some(tag))
+                // Both count up to their first colon.
+                let name = |x: &[u8]| x.split(|&b| b == b':').next().map(<[u8]>::to_vec);
+                s.iter().any(|x| name(x) == name(tag))
             }))),
             (b'A', [tag, var, extra @ ..]) if extra.len() <= 1 => {
                 if &t.label != tag {
@@ -400,12 +403,10 @@ impl Shell<'_> {
                 let Some(set) = t.sets.front() else {
                     return Ok(1);
                 };
-                let Some((index, s)) = set
-                    .iter()
-                    .enumerate()
-                    .skip(t.index)
-                    .find(|(_, s)| s.split(|&b| b == b':').next() == Some(tag))
-                else {
+                let Some((index, s)) = set.iter().enumerate().skip(t.index).find(|(_, s)| {
+                    s.strip_prefix(tag.as_slice())
+                        .is_some_and(|rest| matches!(rest.first(), None | Some(b':')))
+                }) else {
                     t.label.clear();
                     return Ok(1);
                 };
@@ -650,7 +651,11 @@ impl Shell<'_> {
                 for (n, v) in names.iter().zip(spec.buckets) {
                     self.assign(text(n)?, Data::Array(v), false, fds)?;
                 }
-                Ok(i32::from(!any))
+                Ok(match (any, spec.complete) {
+                    (true, _) => 0,
+                    (false, true) => 2,
+                    (false, false) => 1,
+                })
             }
             (b"-s", [p]) if !values => {
                 let Some(single) = spec.single else {

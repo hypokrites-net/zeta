@@ -10,8 +10,10 @@
 
 [[ _matcher_num -gt 1 || "${#:-$PREFIX$SUFFIX}" -le 1 ]] && return 1
 
-local _comp_correct _correct_expl _correct_group comax cfgacc match
+local -a match mbegin mend
+local _comp_correct _correct_expl _correct_group comax cfgacc
 local oldcontext="${curcontext}" opm="$compstate[pattern_match]"
+local dounfunction
 integer ret=1
 
 if [[ "$1" = -a* ]]; then
@@ -43,31 +45,34 @@ fi
 
 _tags corrections original
 
-# Otherwise temporarily define a function to use instead of the builtin that
-# adds matches. This is used to be able to stick the `(#a...)' in the right
-# place (after an ignored prefix).
+# Otherwise temporarily define a function to use instead of
+# the builtin that adds matches. This is used to be able
+# to stick the `(#a...)' in the right place (after an
+# ignored prefix).
 #
-# Current shell structure for use with "always", to make sure we unfunction our
-# compadd and restore any compadd function defined previously.
+# Current shell structure for use with "always", to make sure
+# we unfunction the compadd.
 {
-_shadow -s _approximate compadd
-compadd() {
-  local ppre="$argv[(I)-p]"
+if (( ! $+functions[compadd] )); then
+  dounfunction=1
+  compadd() {
+    local ppre="$argv[(I)-p]"
 
-  [[ ${argv[(I)-[a-zA-Z]#U[a-zA-Z]#]} -eq 0 &&
-      "${#:-$PREFIX$SUFFIX}" -le _comp_correct ]] && return
+    [[ ${argv[(I)-[a-zA-Z]#U[a-zA-Z]#]} -eq 0 &&
+       "${#:-$PREFIX$SUFFIX}" -le _comp_correct ]] && return
 
-  if [[ "$PREFIX" = \~* && ( ppre -eq 0 || "$argv[ppre+1]" != \~* ) ]]; then
-    PREFIX="~(#a${_comp_correct})${PREFIX[2,-1]}"
-  else
-    PREFIX="(#a${_comp_correct})$PREFIX"
-  fi
+    if [[ "$PREFIX" = \~* && ( ppre -eq 0 || "$argv[ppre+1]" != \~* ) ]]; then
+      PREFIX="~(#a${_comp_correct})${PREFIX[2,-1]}"
+    else
+      PREFIX="(#a${_comp_correct})$PREFIX"
+    fi
 
-  (( $_correct_group && ${${argv[1,(r)-(|-)]}[(I)-*[JV]]} )) &&
-      _correct_expl[_correct_group]=${argv[1,(r)-(-|)][(R)-*[JV]]}
+    (( $_correct_group && ${${argv[1,(r)-(|-)]}[(I)-*[JV]]} )) &&
+        _correct_expl[_correct_group]=${argv[1,(r)-(-|)][(R)-*[JV]]}
 
-  compadd@_approximate "$_correct_expl[@]" "$@"
-}
+    builtin compadd "$_correct_expl[@]" "$@"
+  }
+fi
 
 _comp_correct=1
 
@@ -111,7 +116,7 @@ while [[ _comp_correct -le comax ]]; do
 done
 
 } always {
-  _unshadow
+    [[ -n $dounfunction ]] && (( $+functions[compadd] )) && unfunction compadd
 }
 
 (( ret == 0 )) && return 0

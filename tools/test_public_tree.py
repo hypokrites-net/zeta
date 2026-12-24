@@ -111,6 +111,7 @@ class PublicTree(unittest.TestCase):
             ("home folder", "// C:\\\\Users\\\\jane"),
             ("home folder", "// /mnt/c/Users/jane"),
             ("user name", "// github.com/pcxmac-dev"),
+            ("link to a private repository", "// github.com/pcxmac-dev/liminal"),
             ("commit hash", f"// since {ours}"),
             ("commit hash", f"// since {ours[:7]}"),
             ("dead link", "// see docs/GONE.md"),
@@ -141,6 +142,15 @@ class PublicTree(unittest.TestCase):
                 self.assertEqual(status, 1, said)
                 self.assertIn(f"docs/planted.md:2: {kind}: ", said)
                 self.git("rm", "-q", "-f", "docs/planted.md")
+        with self.subTest("a link to a private repository where its name is allowed"):
+            for name in ("liminal-net/README.md", "liminal-net/Cargo.toml", "liminal-net/LICENSE", "THIRD-PARTY-NOTICES.md"):
+                self.put(name, "by pcxmac-dev\n<https://github.com/pcxmac-dev/liminal>\n")
+            self.commit()
+            said = self.write_tree()[1]
+            for name in ("liminal-net/README.md", "liminal-net/Cargo.toml", "liminal-net/LICENSE", "THIRD-PARTY-NOTICES.md"):
+                self.assertIn(f"{name}:2: link to a private repository: ", said)
+                self.assertEqual(f"{name}:1: user name: " in said, name != "liminal-net/LICENSE", said)
+            self.git("rm", "-q", "-r", "-f", "liminal-net", "THIRD-PARTY-NOTICES.md")
         with self.subTest("a name of a file"):
             self.put("zeta/tests/t1234_keys.rs", "\n")
             self.commit()

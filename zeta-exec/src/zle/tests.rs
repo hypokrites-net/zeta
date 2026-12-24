@@ -822,6 +822,111 @@ fn compvalues_tracks_separated_values_and_argument_actions() {
     assert_eq!(output(&s, 1), "d,c=|x|d|c|key|(x y)|1\n");
 }
 
+// All answers are those of zsh 5.9.3.
+#[test]
+fn compadd_takes_arrays_with_k_and_gives_quoted_matches() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _given() {
+          local -a arr=('b file' 'b$x' "b'q" c) w
+          local -A as=(b1 v1 c1 v2)
+          local sc=bscalar o
+          for o in "-A w -a arr" "-A w -Q -a arr" "-O w -a arr" "-O w -k arr" "-O w -k as" \
+              "-O w -a sc" "-O w -k sc" "-O w -a arr[2,3]" "-O w -a arr[2]" "-O w -k as[(I)b*]" \
+              "-O w -a as[b1]" "-O w -a arr[9]"; do
+            w=(unset)
+            compadd ${=o}
+            print -r -- "$? ${(j:|:)w}"
+          done
+          print --
+        }
+        zle -C given complete-word _given
+        bindkey '^I' given
+    "#,
+    );
+    for keys in [&b"x b\t"[..], b"x 'b\t", b"x \"b\t"] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        play(&mut s, &mut t, false);
+    }
+    let shown = output(&s, 1);
+    let runs: Vec<_> = shown.split_terminator("\n\n").collect();
+    assert_eq!(
+        runs[0],
+        "1 b\\ file|b\\$x|b\\'q\n1 b file|b$x|b'q\n1 b file|b$x|b'q\n1 b file|b$x|b'q\n1 b1\n1 \n1 \n1 b$x|b'q\n1 b$x\n1 b1\n1 \n1 "
+    );
+    assert_eq!(runs[1].lines().next(), Some("1 b file|b$x|b'\\''q"));
+    assert_eq!(runs[2].lines().next(), Some("1 b file|b\\$x|b'q"));
+}
+
+#[test]
+fn an_open_parameter_expansion_gives_the_context_of_a_completion() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        observe() {
+            print -r -- "$compstate[context]|$compstate[parameter]|$IPREFIX|$PREFIX"
+        }
+        zle -C observe-word complete-word observe
+        bindkey '^I' observe-word
+    "#,
+    );
+    for (word, found) in [
+        ("$pa", "parameter||$|pa"),
+        ("a$pa", "parameter||$|pa"),
+        ("$#pa", "parameter|||pa"),
+        ("${pa", "brace_parameter||${|pa"),
+        ("${(", "brace_parameter|||${("),
+        ("${(k", "brace_parameter|||${(k"),
+        ("${(s.:.)pa", "brace_parameter|||pa"),
+        ("${+pa", "brace_parameter|||pa"),
+        ("${(k)${pa", "brace_parameter||${|pa"),
+        ("${pa:h", "brace_parameter|||${pa:h"),
+        ("\"${(k)pa", "brace_parameter|||pa"),
+        ("${pa}x", "command|||${pa}x"),
+        ("'${(", "command|||${("),
+        ("\\$pa", "command|||$pa"),
+        ("$(pa", "command|||pa"),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(format!("echo {word}\t").as_bytes());
+        play(&mut s, &mut t, false);
+        let shown = output(&s, 1);
+        assert_eq!(shown.lines().last(), Some(found), "{word}");
+    }
+}
+
+#[test]
+fn the_parameters_of_a_completion_are_local_and_special() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        zmodload zsh/parameter
+        types() {
+            local name
+            for name in words CURRENT PREFIX QIPREFIX compstate; do
+                print -r -- "$parameters[$name]"
+            done
+            print -r -- $+parameters[compquote]
+        }
+        zle -C types complete-word types
+        bindkey '^I' types
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"x a\t");
+    play(&mut s, &mut t, false);
+    assert_eq!(
+        output(&s, 1),
+        "array-local-special\ninteger-local-special\nscalar-local-special\n\
+         scalar-local-readonly-special\nassociation-local-special\n0\n"
+    );
+}
+
 #[test]
 fn compadd_filter_keeps_parallel_descriptions_aligned() {
     let mut s = session();
@@ -1285,6 +1390,45 @@ fn completion_lines(records: &str) -> Vec<&str> {
         .lines()
         .filter_map(|l| l.strip_prefix("line: "))
         .collect()
+}
+
+// The functions that come with zeta complete common programs. None of these
+// lines asks a program that may be missing.
+#[test]
+fn the_shipped_functions_complete_common_commands() {
+    let mut failed = vec![];
+    for (keys, line) in [
+        ("colon -d:al\t", "colon -d:alpha "),
+        ("gzip --decomp\t", "gzip --decompress "),
+        // Every letter is there.
+        ("letters -ab\t", "letters -ab "),
+        ("setopt noautoremoves\t", "setopt noautoremoveslash "),
+        ("which forea\t", "which foreach "),
+        ("ssh -o StrictHostK\t", "ssh -o StrictHostKeyChecking="),
+        ("rsync --delete-befo\t", "rsync --delete-before "),
+        ("kill -s TER\t", "kill -s TERM "),
+        ("print ${#HISTCH\t", "print ${#HISTCHARS}"),
+        ("print \"a $HISTCH\t", "print \"a $HISTCHARS "),
+        ("print \"$HISTCH\t", "print \"$HISTCHARS "),
+        ("print ${${HISTCH\t", "print ${${HISTCHARS}}"),
+        ("print $mydirec\t", "print $mydirectory/"),
+        ("print ${mydirec\t", "print ${mydirectory}/"),
+        ("print a$mydirec\t", "print a$mydirectory "),
+        ("print \"${mydirec\t", "print \"${mydirectory} "),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut s = completion_session(dir.path());
+        eval(
+            &mut s,
+            "_colon() { _arguments '-d\\:-[a]:b:(alpha)' '-d[c]' }; compdef _colon colon
+             _letters() { _arguments -s '-a[x]' '-b[y]' }; compdef _letters letters
+             mydirectory=$PWD",
+        );
+        let records = completion_burst(&mut s, keys);
+        let lines = completion_lines(&records);
+        failed.extend((!lines[0].starts_with(&format!("{{{line}"))).then(|| lines[0].to_owned()));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 #[test]

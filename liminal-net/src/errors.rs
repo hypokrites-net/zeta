@@ -123,6 +123,17 @@ pub enum NetError {
     Remote(NodeError),
 }
 
+impl NetError {
+    /// Whether it only says that the other end went away.
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            NetError::Closed => true,
+            NetError::Io(e) => crate::frame::closed(e),
+            _ => false,
+        }
+    }
+}
+
 /// A node's code that reached another node answers its own caller with what went wrong: the other node's own
 /// refusal as it came, or the network's failure as a `NetError` record.
 impl From<NetError> for NodeError {

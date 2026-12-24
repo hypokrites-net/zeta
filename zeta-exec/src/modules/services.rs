@@ -902,8 +902,9 @@ impl Shell<'_> {
         if self.parameter_autoload(name) {
             return "undefined".into();
         }
-        let local = self.scopes.iter().any(|scope| scope.contains_key(name));
         let p = self.variables.get(name);
+        let local = self.scopes.iter().any(|scope| scope.contains_key(name))
+            || p.is_some_and(|p| p.completion);
         let mut kind = self.binding_type(name, p, local);
         if p.is_some_and(|p| p.reference_depth.is_some())
             && let Ok((target, slot)) = self.reference_binding(name)
@@ -961,6 +962,7 @@ impl Shell<'_> {
             }
             _ if module && name == "keymaps" => "array",
             Some(p) if p.reference_depth.is_some() => "nameref",
+            Some(p) if p.completion && name == "CURRENT" => "integer",
             Some(p) => match (&p.number, &p.data) {
                 (params::Numeric::Integer(_), _) => "integer",
                 (params::Numeric::Fixed(_) | params::Numeric::Scientific(_), _) => "float",
@@ -987,7 +989,9 @@ impl Shell<'_> {
         if clock
             || table.is_some_and(|t| t.readonly)
             || frozen
-            || p.is_some_and(|p| p.readonly)
+            || p.is_some_and(|p| {
+                p.readonly || p.completion && matches!(name, "QIPREFIX" | "QISUFFIX")
+            })
             || special && params::readonly_special(name)
         {
             kind.push_str("-readonly");
@@ -1017,7 +1021,7 @@ impl Shell<'_> {
             kind.push_str("-hideval");
         }
         if hidden_special
-            || p.is_some_and(|p| p.database.is_some())
+            || p.is_some_and(|p| p.database.is_some() || p.completion)
             || special
                 && (params::readonly_special(name)
                     || self.is_path_tie(name)
@@ -1131,17 +1135,20 @@ impl Shell<'_> {
                     })
                     .collect(),
             ),
-            "options" => assoc(builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
-                let (name, invert) = builtins::option_name(s);
-                (
-                    name,
-                    if self.options.contains_id(builtins::OptionId::from_index(i)) != invert {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                )
-            })),
+            "options" => {
+                let state = |on| if on { "on" } else { "off" };
+                let options = builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
+                    let (name, invert) = builtins::option_name(s);
+                    let set = self.options.contains_id(builtins::OptionId::from_index(i));
+                    (name, state(set != invert))
+                });
+                // The second names count as well, such as `braceexpand`.
+                let aliases = builtins::OPTION_ALIASES.iter().map(|&name| {
+                    let (key, invert) = builtins::option_key(name);
+                    (name, state(self.options.contains(key) != invert))
+                });
+                assoc(options.chain(aliases))
+            }
             "builtins" => {
                 let mut map = BTreeMap::new();
                 for name in builtins::BUILTINS {

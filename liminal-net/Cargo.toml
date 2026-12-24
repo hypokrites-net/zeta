@@ -3,7 +3,6 @@ name = "liminal-net"
 description = "Liminal's network of nodes: the Hillock trait, dendrites, axon, synapses, synaptic functions and the protocol"
 version = "0.2.5"
 license = "0BSD"
-repository = "https://github.com/pcxmac-dev/liminal"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

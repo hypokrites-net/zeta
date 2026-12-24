@@ -1,26 +1,19 @@
 #autoload
 
-local format raw
-local -a gopt
-local -A opth
+local format raw gopt
 
-zparseopts -A opth -D -F - \
-  {1+,2+,V+:,J+:}=gopt F: M: n o: q s: S: x: X: \
-  e r \
-|| return
-
-if (( $+opth[-e] )); then
+if [[ "$1" = -e ]]; then
   local expl ret=1 tag
 
   _comp_mesg=yes
 
-  if (( $# > 1 )); then
-    tag=$1
+  if (( $# > 2 )); then
+    tag="$2"
     shift
   else
     tag="$curtag"
   fi
-  _tags "$tag" && while _next_label "$tag" expl "$1"; do
+  _tags "$tag" && while _next_label "$tag" expl "$2"; do
     compadd ${expl:/-X/-x}
     ret=0
   done
@@ -31,17 +24,22 @@ if (( $+opth[-e] )); then
   return ret
 fi
 
+gopt=()
+zparseopts -D -a gopt 1 2 V J
+
 _tags messages || return 1
 
-if (( $+opth[-r] )); then
-  raw=yes format=$1
+if [[ "$1" = -r ]]; then
+  raw=yes
+  shift
+  format="$1"
 else
   zstyle -s ":completion:${curcontext}:messages" format format ||
       zstyle -s ":completion:${curcontext}:descriptions" format format
 fi
 
 if [[ -n "$format$raw" ]]; then
-  [[ -z "$raw" ]] && zformat -Fq format "$format" "d:$1" "${(@)argv[2,-1]}"
+  [[ -z "$raw" ]] && zformat -F format "$format" "d:$1" "${(@)argv[2,-1]}"
   builtin compadd "$gopt[@]" -x "$format"
   _comp_mesg=yes
 fi

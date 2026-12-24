@@ -25,9 +25,9 @@ distributions, macOS and ARM computers were not tried.
 
 ## Main limits
 
-- The folder `functions` has completion itself and the parts it is made of, but not the completions of single programs
-  such as `git`, nor extras such as `zmv` or `promptinit`. They can come
-  [from a copy of zsh](docs/GUIDE.md#functions-of-zsh-that-are-not-here).
+- The folder `functions` has 1,199 of the 1,241 functions of zsh, with the completions of `git`, `ssh`, `tar` and more
+  than 1,500 other commands. zsh itself has none for `cargo` or `docker`; such programs
+  [bring their own](docs/GUIDE.md#completions-of-programs).
 - On Windows zeta brings no `ls`, `sed` and the like. It uses those on `PATH`, for example the ones of Git for Windows.
 - On Windows a running program cannot be suspended: `^Z` does nothing. There are no FIFOs, and `<(...)` goes through a
   temporary file.

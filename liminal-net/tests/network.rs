@@ -376,6 +376,41 @@ async fn a_node_securing_its_data_is_waited_for_then_started_again() {
     );
 }
 
+/// A node that ends closes the connections it had not admitted yet, also in the middle of their handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_ends_during_the_handshake_is_started_again() {
+    let dir = TempDir::new();
+    let (node, _) = echo(&dir);
+    let mut ending = transport::Listener::bind(&node.config().address()).unwrap();
+    let ended = tokio::spawn(async move {
+        let mut conn = ending.accept().await.unwrap();
+        let challenge = Op::Challenge {
+            proto: liminal_net::PROTO,
+            nonce: liminal_net::handshake::nonce(),
+        };
+        frame::write(&mut conn, &challenge.to_value()).await.unwrap();
+        frame::read(&mut conn).await.unwrap().expect("the caller's proof");
+    });
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = {
+        let (node, launches) = (node.clone(), launches.clone());
+        move || {
+            launches.fetch_add(1, Ordering::SeqCst);
+            let node = node.clone();
+            tokio::spawn(async move { node.serve().await });
+            Ok(())
+        }
+    };
+    let (caller, _) = app(&dir);
+    let remote = caller.reach(&node.target(), Some(&launcher)).await.unwrap();
+    assert_eq!(
+        remote.request("echo", vec![json!("new")], Map::new()).await.unwrap(),
+        json!("new")
+    );
+    ended.await.unwrap();
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn the_start_command_is_detached_windowless_and_silent() {
     assert_eq!(START_FLAGS, 0x0800_0208);
