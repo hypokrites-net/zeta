@@ -884,7 +884,10 @@ fn spawn_child(
             if let Some(cmd) = interpreter {
                 error = cmd.launch_error(error);
             }
-            let message = format!("{}: {}\n", path.to_string_lossy(), error);
+            let message = format!(
+                "{}: {error}\n",
+                zeta_lex::nice_text(&path.to_string_lossy())
+            );
             libc::write(2, message.as_ptr().cast(), message.len());
             libc::_exit(if error.kind() == io::ErrorKind::NotFound {
                 127
@@ -1837,6 +1840,29 @@ impl Drop for ShellTerminal {
 pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);
 extern "C" fn record(sig: i32) {
     crate::signals::queue(sig);
+}
+/// Whether the file is a terminal whose other side was closed.
+pub(crate) fn terminal_gone(file: &File) -> bool {
+    let mut modes = std::mem::MaybeUninit::uninit();
+    // SAFETY: the buffer is writable for the modes, which are not read.
+    let result = unsafe { libc::tcgetattr(file.as_raw_fd(), modes.as_mut_ptr()) };
+    result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EIO)
+}
+#[test]
+fn a_terminal_is_gone_when_its_other_side_was_closed() {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    let none = std::ptr::null_mut();
+    // SAFETY: both numbers are written, and each file owns its descriptor.
+    let (master, slave) = unsafe {
+        let made = libc::openpty(&mut master, &mut slave, none, none.cast(), none.cast());
+        assert_eq!(made, 0);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    assert!(!terminal_gone(&slave));
+    drop(master);
+    assert!(terminal_gone(&slave));
+    assert!(!terminal_gone(&File::open("/dev/null").unwrap()));
 }
 pub(crate) fn hang_up_group() {
     // SAFETY: these calls take no pointers and are safe in a signal handler.

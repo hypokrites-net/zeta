@@ -169,3 +169,55 @@ fn unset_by_pattern_follows_references() {
         assert_eq!(out, want, "{code}");
     }
 }
+
+/// A name from outside, a file of an archive for example, must not send the
+/// terminal any sequence. zsh 5.9.3 shows the same text.
+#[test]
+fn messages_show_control_characters_of_names() {
+    let shown = r"a^[]0;b^G\n\tc";
+    let name = r"n=$'a\e]0;b\a\n\tc'; ";
+    // Windows has its own words for a name that no file can have.
+    for (code, end) in [
+        ("cd $n", format!(": {shown}\n")),
+        ("print <$n", format!(": {shown}\n")),
+        ("$n", format!(": {shown}\n")),
+        (
+            "print -r -- *$n",
+            format!("zsh:1: no matches found: *{shown}\n"),
+        ),
+        (
+            "trap : $n",
+            format!("zsh:trap:1: undefined signal: {shown}\n"),
+        ),
+        (
+            "$n() { nosuch }; $n",
+            format!("{shown}: command not found: nosuch\n"),
+        ),
+        (
+            "$n() { logout }; $n",
+            format!("{shown}:logout: not login shell\n"),
+        ),
+        (
+            "f() { zparseopts -F a=x }; f --$n",
+            format!("f: bad option: --{shown}\n"),
+        ),
+        // A program's own output stays as it is.
+        ("print -rnu2 -- $n", "a\x1b]0;b\x07\n\tc".into()),
+    ] {
+        let (_, _, err) = eval(&format!("{name}{code}"));
+        assert!(err.ends_with(&end), "{code}: {err:?}");
+    }
+}
+
+/// The name of a file stands before the messages about its text.
+#[cfg(unix)]
+#[test]
+fn messages_show_control_characters_of_the_script() {
+    let (_, _, err) = eval(
+        r#"n=$'./a\e]0;b\a'; for text in ')' 'nosuch' 'trap ")" USR1; kill -USR1 $$' 'print ${|)}'; do
+  print -r -- $text >$n; . $n
+done"#,
+    );
+    assert_eq!(err.matches("./a^[]0;b^G:1: ").count(), 4, "{err:?}");
+    assert!(!err.contains('\x1b'), "{err:?}");
+}

@@ -22,6 +22,17 @@ pub(crate) fn hangup_pending() -> bool {
 /// No trap takes HUP: it ends this shell.
 static HUP_ENDS: AtomicBool = AtomicBool::new(false);
 static HUNG_UP: AtomicBool = AtomicBool::new(false);
+/// Wait a moment for the HUP of a terminal that has gone. Another thread may
+/// take the signal just after this one has seen the end of the input.
+pub(crate) fn await_hangup() {
+    let start = std::time::Instant::now();
+    while HUP_ENDS.load(Ordering::Relaxed)
+        && !hangup_pending()
+        && start.elapsed() < std::time::Duration::from_secs(1)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 /// A hangup ends the shell. Its subshells in this process end with it.
 pub(crate) fn hung_up() -> bool {
     HUNG_UP.load(Ordering::Relaxed)
@@ -574,7 +585,7 @@ impl Shell<'_> {
                 writeln!(
                     platform::file(fds, 2)?,
                     "{}:{line}: {}",
-                    self.name,
+                    nice_text(self.name),
                     error.message
                 )?;
                 return Ok(1);
@@ -590,7 +601,7 @@ impl Shell<'_> {
         self.run_trap(sig, fds, false)
     }
 
-    fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
+    pub(super) fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
         if matches!(sig, "KILL" | "STOP")
             || self.replaced
             // An error that unwinds the shell takes its EXIT traps along.

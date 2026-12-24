@@ -171,6 +171,13 @@ pub(crate) fn hang_up_group() {
 /// The programs of a closed console are told by the system.
 #[cfg(windows)]
 pub(crate) fn hang_up_group() {}
+#[cfg(unix)]
+pub(crate) use unix::terminal_gone;
+/// `console_closed` tells it here, and before any read ends.
+#[cfg(windows)]
+pub(crate) fn terminal_gone(_: &File) -> bool {
+    false
+}
 /// Whether the console closed under the shell. A Unix terminal sends HUP.
 #[cfg(unix)]
 pub(crate) fn console_closed() -> bool {

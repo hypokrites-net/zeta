@@ -4,13 +4,19 @@ use super::{
     keymap::{Binding, Map},
     terminal::{Input, Terminal},
 };
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Decoder {
     queue: VecDeque<u8>,
     macros: usize,
     pub signal_aware: bool,
+    /// When a read without a time limit must end for TMOUT.
+    pub alarm: Option<Instant>,
 }
 pub(crate) enum Key {
     Bound(Vec<u8>, Binding),
@@ -65,10 +71,11 @@ impl Decoder {
         if let Some(b) = self.queue.pop_front() {
             return Ok(Input::Byte(b));
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let input = loop {
             let slice = if self.signal_aware {
-                if crate::signals::pending() {
+                let alarm = self.alarm.filter(|_| wait.is_none());
+                if crate::signals::pending() || alarm.is_some_and(|at| Instant::now() >= at) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let quantum = Duration::from_millis(25);
@@ -148,39 +155,34 @@ impl Decoder {
         limit: usize,
     ) -> io::Result<String> {
         const END: &[u8] = b"\x1b[201~";
+        // The end mark can be lost with a connection. Every key would then be
+        // text of the paste, ^C included, so a pause ends it too.
+        const PAUSE: Duration = Duration::from_secs(1);
         let mut data = Vec::new();
         let mut matched = 0;
         let mut oversized = false;
-        loop {
-            match self.raw(t, None).inspect_err(|_| {
-                if !oversized {
-                    self.push(&data);
-                    self.push(trigger);
-                }
-            })? {
-                Input::Byte(b) => {
-                    // Drain oversized pastes all the way through the closing
-                    // sequence. Never interpret their tail as editor commands.
-                    matched = if b == END[matched] {
-                        matched + 1
-                    } else {
-                        usize::from(b == END[0])
-                    };
-                    if !oversized {
-                        data.push(b);
-                        oversized = data.len() - matched > limit;
-                    }
-                    if matched == END.len() {
-                        if !oversized {
-                            data.truncate(data.len() - END.len());
-                        }
-                        break;
-                    }
-                }
-                Input::Eof => break,
-                _ => {}
+        while let Input::Byte(b) = self.raw(t, Some(PAUSE)).inspect_err(|_| {
+            if !oversized {
+                self.push(&data);
+                self.push(trigger);
+            }
+        })? {
+            // Drain oversized pastes all the way through the closing
+            // sequence. Never interpret their tail as editor commands.
+            matched = if b == END[matched] {
+                matched + 1
+            } else {
+                usize::from(b == END[0])
+            };
+            if !oversized {
+                data.push(b);
+                oversized = data.len() - matched > limit;
+            }
+            if matched == END.len() {
+                break;
             }
         }
+        data.truncate(data.len().saturating_sub(matched));
         if oversized || data.len() > limit {
             // Reject this paste without turning a size limit into a terminal
             // failure that would end the interactive session.
@@ -344,6 +346,45 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_paste_that_never_ends_is_text_after_a_pause() {
+        // A terminal that shows no more input only when it may time out.
+        struct Silent(&'static [u8]);
+        impl Terminal for Silent {
+            fn enter(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn restore(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn size(&self) -> io::Result<(usize, usize)> {
+                unreachable!()
+            }
+            fn write(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
+                let Some((&b, rest)) = self.0.split_first() else {
+                    assert!(wait.is_some_and(|d| d >= Duration::from_millis(500)));
+                    return Ok(Input::Timeout);
+                };
+                self.0 = rest;
+                Ok(Input::Byte(b))
+            }
+        }
+        let mut decoder = Decoder::default();
+        for (typed, limit, text) in [
+            (b"echo X\recho Y\r".as_slice(), 100, "echo X\necho Y\n"),
+            // Half an end mark is no text.
+            (b"echo X\x1b[20", 100, "echo X"),
+            (b"echo X", 3, ""),
+        ] {
+            let pasted = decoder.paste_limited(&mut Silent(typed), b"start", limit);
+            assert_eq!(pasted.unwrap(), text);
+            assert_eq!(decoder.queued(), 0);
+        }
     }
 
     #[test]

@@ -3337,3 +3337,157 @@ mod compctl_differential;
 mod completion_ends_differential;
 #[path = "../tests/completion_leftovers_differential.rs"]
 mod completion_leftovers_differential;
+/// A terminal where a second passes at each look once `typed` has been read.
+/// A quiet descriptor with a handler makes the editor look while it waits.
+struct Unattended {
+    typed: VecDeque<u8>,
+    clock: Arc<crate::clock::ManualClock>,
+    screen: fs::File,
+    looks: usize,
+}
+impl Terminal for Unattended {
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        Ok((40, 8))
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.screen.write_all(bytes)
+    }
+    fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+        if let Some(byte) = self.typed.pop_front() {
+            return Ok(Input::Byte(byte));
+        }
+        self.looks += 1;
+        assert!(self.looks < 100, "nothing ended the wait");
+        self.clock.add_wall(1);
+        Ok(Input::Timeout)
+    }
+}
+#[test]
+fn scheduled_commands_run_during_the_wait_and_leave_the_line_alone() {
+    let mut s = session();
+    let (read, _write) = platform::pipe().unwrap();
+    s.fds.insert(11, Some(Arc::new(read)));
+    let clock = crate::clock::ManualClock::new(100);
+    s.shell.install_clock(clock.clone());
+    eval(
+        &mut s,
+        "never() { : }; zle -F 11 never; PS1='ready '; zmodload zsh/sched
+sched +1 'print a$?; return 4'; sched +2 nosuch
+sched -o +3 'print b$?'; sched +4 'exit 5'",
+    );
+    s.shell.last = 3;
+    // What the commands print and the line go to one file, in order.
+    let screen = platform::file(&s.fds, 1).unwrap().try_clone().unwrap();
+    s.edit(&mut Unattended {
+        typed: b"abc".iter().copied().collect(),
+        clock,
+        screen,
+        looks: 0,
+    })
+    .unwrap();
+    // `return` and errors end the event, neither the line nor the next one.
+    assert_eq!(output(&s, 2), "zsh: command not found: nosuch\n");
+    assert!(s.shell.exits());
+    assert_eq!(s.shell.last, 5);
+    // -o clears the line before the command and draws it again.
+    let shown = output(&s, 1);
+    let (line, rest) = shown.split_once("a3\n").expect(&shown);
+    assert!(line.contains("ready") && line.ends_with("abc"), "{shown:?}");
+    let (_, line) = rest.split_once("\r\nb3\n").expect(&shown);
+    assert!(line.contains("ready abc"), "{shown:?}");
+}
+#[test]
+fn a_key_puts_off_the_end_of_an_idle_shell() {
+    let mut s = session();
+    eval(&mut s, "TMOUT=60");
+    let editor = Editor::new("", "", 1, Memory::default(), false, false);
+    s.shell.editor = Some(crate::Shared::new(editor));
+    s.shell.start_alarm();
+    let fds = s.fds.clone();
+    let past = Instant::now();
+    let e = s.shell.editor.as_mut().unwrap();
+    let start = e.last_key;
+    assert_eq!(e.alarm, start.checked_add(Duration::from_secs(60)));
+    // The time since the prompt has run out, that since the last key has not.
+    e.alarm = Some(past);
+    e.key_arrived();
+    let key = e.last_key;
+    assert!(key >= past);
+    s.shell.check_idle(&fds);
+    assert!(s.shell.jump.is_none());
+    let e = s.shell.editor.as_mut().unwrap();
+    assert_eq!(e.alarm, key.checked_add(Duration::from_secs(60)));
+    // A trap runs all the same, and the time then starts anew.
+    eval(&mut s, "TRAPALRM() { ran=$1; TMOUT=0 }");
+    s.shell.editor.as_mut().unwrap().alarm = Some(past);
+    s.shell.check_idle(&fds);
+    assert_eq!(s.shell.get("ran").unwrap().scalar(), b"14");
+    assert!(s.shell.jump.is_none());
+    assert_eq!(s.shell.editor.as_ref().unwrap().alarm, None);
+    for limit in ["-1", "0", "", "nosuch"] {
+        eval(&mut s, &format!("TMOUT={limit}"));
+        s.shell.start_alarm();
+        assert_eq!(s.shell.editor.as_ref().unwrap().alarm, None, "{limit}");
+    }
+}
+#[test]
+fn a_paste_at_the_named_command_prompt_stays_in_the_name() {
+    let mut s = session();
+    let mut t = Scripted::default();
+    t.keys(b"a\x1bx\x1b[200~accept-line\recho \x1b]0;b\x07\r\x1b[201~");
+    t.events.push_back(Input::Resize);
+    // Enter finds no such widget and the line goes on.
+    t.keys(b"\rb\r");
+    s.edit(&mut t).unwrap();
+    let shown = String::from_utf8_lossy(&t.output);
+    let name = r"accept-line\necho ^[]0;b^G\n";
+    for text in ["execute: ", "No such widget `"] {
+        assert!(shown.contains(&format!("{text}{name}")), "{shown:?}");
+    }
+    assert!(!shown.contains("\x1b]0;b"), "{shown:?}");
+    assert_eq!(output(&s, 2), "zsh: command not found: ab\n");
+}
+/// A trap function that returns an error interrupts the line, not the next.
+#[test]
+fn a_failed_alarm_trap_ends_only_the_line() {
+    let mut s = session();
+    let (read, _write) = platform::pipe().unwrap();
+    s.fds.insert(11, Some(Arc::new(read)));
+    eval(
+        &mut s,
+        "never() { : }; zle -F 11 never; TRAPALRM() { TMOUT=0; zle -F 11; return 1 }; TMOUT=1",
+    );
+    let start = Instant::now();
+    struct Later(Instant, VecDeque<u8>);
+    impl Terminal for Later {
+        fn enter(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn restore(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> io::Result<(usize, usize)> {
+            Ok((40, 8))
+        }
+        fn write(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
+            if let Some(wait) = wait {
+                std::thread::sleep(wait);
+                assert!(self.0.elapsed() < Duration::from_secs(30));
+                return Ok(Input::Timeout);
+            }
+            Ok(self.1.pop_front().map_or(Input::Eof, Input::Byte))
+        }
+    }
+    let keys = b"print next\r".iter().copied().collect();
+    s.edit(&mut Later(start, keys)).unwrap();
+    assert_eq!(output(&s, 1), "next\n");
+}
