@@ -3098,9 +3098,9 @@ fn perform<T: Terminal>(
     if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {
         let e = shell.editor.as_ref().unwrap();
         let motion = e.operator.is_some();
-        let keys = e.keys.clone();
+        let text = decoder.paste(t, &e.keys.clone())?;
         // As the range of an operator it fails.
-        paste = Some(decoder.paste(t, &keys)?).filter(|_| !motion);
+        paste = (!motion).then_some(text);
     }
     if let Some(text) = paste {
         if let Err(e) = shell.insert_text(&text, fds) {
