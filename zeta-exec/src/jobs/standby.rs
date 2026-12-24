@@ -84,6 +84,7 @@ impl Baseline {
             || self.state.suffix_aliases != sh.suffix_aliases
             || self.state.named_dirs != sh.named_dirs
             || self.state.dir_stack != sh.dir_stack
+            || self.state.styles != sh.styles
             || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
@@ -663,6 +664,23 @@ mod tests {
         let base = Baseline::capture(sh);
         assert!(base.compatible(sh));
         sh.dir_stack = Shared::new(vec![b"/x".to_vec()]);
+        assert!(!base.compatible(sh));
+    }
+
+    #[test]
+    fn a_changed_style_retires_a_standby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let set = |sh: &mut Shell<'_>, words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|s| s.as_bytes().to_vec()).collect();
+            assert_eq!(sh.zstyle(&words, &Descriptors::new()).unwrap(), 0);
+        };
+        set(sh, &[":a", "b", "c"]);
+        let base = Baseline::capture(sh);
+        assert!(base.compatible(sh));
+        set(sh, &[":a", "b", "d"]);
         assert!(!base.compatible(sh));
     }
 

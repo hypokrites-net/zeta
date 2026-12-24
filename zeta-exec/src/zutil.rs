@@ -4,13 +4,59 @@ use super::*;
 mod format;
 mod regex;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Style {
     context: String,
     name: String,
     weight: (usize, usize),
     values: Vec<Vec<u8>>,
     eval: bool,
+}
+
+/// The styles for a shell in another process, in their order.
+pub(super) fn encode_styles(styles: &[Style]) -> io::Result<Vec<u8>> {
+    let mut out = vec![];
+    for style in styles {
+        let (parts, exact) = style.weight;
+        for number in [parts, exact, usize::from(style.eval), style.values.len()] {
+            let number = u32::try_from(number).map_err(io::Error::other)?;
+            out.extend(number.to_le_bytes());
+        }
+        let texts = [style.context.as_bytes(), style.name.as_bytes()];
+        for text in texts
+            .into_iter()
+            .chain(style.values.iter().map(Vec::as_slice))
+        {
+            jobs::write_field(&mut out, text)?;
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn decode_styles(mut input: &[u8]) -> io::Result<Vec<Style>> {
+    let mut styles = vec![];
+    while !input.is_empty() {
+        let mut number = || jobs::read_number(&mut input).map(|n| n as usize);
+        let weight = (number()?, number()?);
+        let (eval, count) = (number()? != 0, number()?);
+        let mut text = || {
+            let text = jobs::read_field(&mut input)?.to_vec();
+            String::from_utf8(text).map_err(io::Error::other)
+        };
+        let (context, name) = (text()?, text()?);
+        let mut values = vec![];
+        for _ in 0..count {
+            values.push(jobs::read_field(&mut input)?.to_vec());
+        }
+        styles.push(Style {
+            context,
+            name,
+            weight,
+            values,
+            eval,
+        });
+    }
+    Ok(styles)
 }
 
 fn quote(s: &str) -> String {

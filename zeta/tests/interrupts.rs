@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: 0BSD
 //! What ^C, ^Z and fg do in an interactive shell, typed at a terminal. The
 //! expected text is zsh 5.9.3's: set ZETA_ORACLE_ZSH to a zsh to run the same
 //! cases with it.

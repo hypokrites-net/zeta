@@ -98,6 +98,7 @@ struct WorkerState {
     suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     dir_stack: Shared<Vec<Vec<u8>>>,
+    styles: Shared<Vec<zutil::Style>>,
     modules: modules::Snapshot,
 }
 struct WorkerLaunch {
@@ -341,6 +342,7 @@ impl WorkerState {
             suffix_aliases: sh.suffix_aliases.clone(),
             named_dirs: sh.named_dirs.clone(),
             dir_stack: sh.dir_stack.clone(),
+            styles: sh.styles.clone(),
             modules: sh.modules.snapshot(),
         }
     }
@@ -555,6 +557,7 @@ impl WorkerState {
             automatic_fpath.as_encoded_bytes(),
             &fpath_preset,
             &history,
+            &zutil::encode_styles(&self.styles)?,
             &definitions,
             &associations,
             &self.modules.encode(),
@@ -1767,6 +1770,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let automatic_fpath = read_field(&mut bytes)?;
     let mut fpath_preset = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
+    let styles = zutil::decode_styles(read_field(&mut bytes)?)?;
     let definitions = read_field(&mut bytes)?;
     let associations = read_field(&mut bytes)?;
     let modules =
@@ -1838,6 +1842,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     }
     shell.history.restore_entries(history)?;
     restore_worker_functions(&mut shell, definitions)?;
+    shell.styles = Shared::new(styles);
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
     #[cfg(any(windows, target_os = "linux"))]
@@ -1919,7 +1924,7 @@ fn eval_context_entry(name: &str) -> std::borrow::Cow<'static, str> {
     }
 }
 
-fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
+pub(super) fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
     let mut n = [0; 4];
     bytes.read_exact(&mut n)?;
     Ok(u32::from_le_bytes(n))
