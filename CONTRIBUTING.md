@@ -11,6 +11,8 @@ ask for something newer than 5.9.3, the suites count. A difference on purpose ne
 
 ## Before you send a change
 
+The branch `main` holds the current release, `dev` the work on the next one. Start from `dev`, and send a pull request to it.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
