@@ -3072,11 +3072,10 @@ fn perform<T: Terminal>(
             }
         } else if e.keys.last() == Some(&4)
             && e.operator.is_none()
-            && !e.within
             && searched.is_none()
         {
             // It ends the line whatever it is bound to, also as the last of
-            // several keys, but not when an operator or a widget reads it.
+            // several keys, but not when an operator or a search reads it.
             e.result = Outcome::Eof;
             return Ok(true);
         }
