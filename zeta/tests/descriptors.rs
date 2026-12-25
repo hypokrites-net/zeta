@@ -457,7 +457,7 @@ fn the_shell_starts_with_room_for_few_descriptors() {
     let place = Place::new();
     // Whatever started the tests can leave them descriptors of its own, as the
     // first line does. The shell is to have the standard ones only.
-    let close = "exec 11</dev/null 12</dev/null
+    let close = "exec 4</dev/null 8</dev/null 11</dev/null
          for fd in /proc/$$/fd/*; do
              fd=${fd##*/}; if ((fd > 2)); then eval \"exec $fd<&-\"; fi
          done";

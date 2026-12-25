@@ -1513,7 +1513,7 @@ pub(crate) mod tests {
             ),
             (
                 // Without -r, `\x86` in the PATH of Windows is a byte.
-                r"unset x; PATH+='\x86'; print -r -- ${x-none} $PATH ${+nothing}; path+=(/none)",
+                r"unset x; PATH='\x86'$PATH; print -r -- ${x-none} $PATH ${+nothing}; path+=(/none)",
                 false,
             ),
             (
