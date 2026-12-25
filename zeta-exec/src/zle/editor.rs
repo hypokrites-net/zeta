@@ -1,11 +1,8 @@
 // Editing, word motion, kill buffers and vi operators follow Src/Zle/zle_{misc,move,word,vi,utils}.c.
 // Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::undo::Change;
-use crate::{
-    Data, Fault, Parameter, Result,
-    history::{Direction, History},
-    params::Numeric,
-};
+use crate::{Data, Parameter, Result, history::History, params::Numeric};
+pub(super) use history::SearchKey;
 mod history;
 mod motion;
 mod vi;
@@ -16,6 +13,7 @@ use std::{
     ops::Range,
     time::Instant,
 };
+pub(super) use vi::gives_range;
 
 #[derive(Clone, Default)]
 pub(super) struct Line {
@@ -112,6 +110,10 @@ pub(super) struct Memory {
     pub stack: Vec<(Vec<u8>, usize)>,
     vi_search: Option<(String, bool)>,
     pub last_search: String,
+    /// The text of the last incremental search that was given up.
+    last_aborted: String,
+    /// The last match of one.
+    match_span: Range<usize>,
     pub local_history: bool,
     registers: BTreeMap<char, (Vec<char>, bool)>,
 }
@@ -123,21 +125,104 @@ pub(super) enum Outcome {
     Interrupt,
     Eof,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Search {
     pub origin: Line,
     pub query: String,
     pub forward: bool,
     pub failed: bool,
     pub vi: bool,
-    pub original_direction: bool,
+    original_direction: bool,
     pattern: bool,
+    /// The pattern has been looked for from here.
+    compiled: bool,
     extended_glob: bool,
-    pub matched: Option<Range<usize>>,
+    matched: Option<Range<usize>>,
     sensitive: bool,
+    /// Where in the line the last match is.
+    at: usize,
+    /// The event and the place where the search for another pattern begins.
+    again: (usize, usize),
+    /// What each key began with.
+    spots: Vec<history::Spot>,
+    /// The widget that began it, and the keymap before.
+    pub widget: String,
+    pub map: String,
+    /// How many keys waited, if a widget gave the text to look for.
+    pub keep: Option<usize>,
+    /// It has ended, and the hook for that is still to run.
+    pub over: bool,
+}
+/// What becomes of a key of a search.
+#[derive(Default)]
+pub(super) enum SearchEnd {
+    /// The search took it and goes on.
+    #[default]
+    None,
+    /// It ended the search.
+    Taken,
+    /// It ended the search and is still to be read.
+    Again,
+    /// It ended the search and its widget runs as part of it.
+    Run,
+}
+impl Search {
+    /// Whether the line is a match (isearch_active).
+    fn active(&self) -> bool {
+        !self.vi && !self.failed && self.matched.is_some()
+    }
+}
+/// Whether a builtin widget reads a motion for what it does.
+pub(super) fn operator(w: &str) -> bool {
+    matches!(
+        w,
+        "vi-delete"
+            | "vi-change"
+            | "vi-yank"
+            | "vi-indent"
+            | "vi-unindent"
+            | "vi-up-case"
+            | "vi-down-case"
+            | "vi-oper-swap-case"
+    )
+}
+/// An operator that waits for its range.
+#[derive(Clone)]
+pub(super) struct Operator {
+    name: String,
+    /// The widget whose key, typed again, takes whole lines.
+    pub widget: String,
+    /// The widget before it.
+    last: String,
+    count: Option<i32>,
+    /// `V` or `v` came before the motion: whole lines, or not.
+    whole: Option<bool>,
+}
+/// A widget is running that gives an operator its range.
+#[derive(Clone)]
+pub(super) struct Motion {
+    operator: Operator,
+    from: Line,
+    /// The argument typed for it alone.
+    count: Option<i32>,
+    /// It set the mark: the range begins there and not at the cursor.
+    marked: bool,
+    lines: bool,
+    /// A builtin widget of a key, which still reads a character.
+    pub reads: bool,
+}
+/// Calls a hook of the user, if there is one of this name, on the editor as it
+/// is in the middle of a widget.
+pub(super) type Hook<'a> = dyn FnMut(&mut Editor, &str, Option<&str>) + 'a;
+/// What a builtin widget works with.
+pub(super) struct Context<'a> {
+    pub history: &'a History,
+    pub words: &'a str,
+    pub extended_glob: bool,
+    pub hook: &'a mut Hook<'a>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dispatch {
+pub(super) enum Dispatch {
     Key,
     Widget,
     Vared,
@@ -148,8 +233,16 @@ pub(crate) struct Editor {
     pub(super) line: Line,
     pub(super) map: String,
     pub(super) last: String,
+    /// The widget before the first of this line.
+    pub(super) before: String,
+    /// The operator that the widget of the last key was a motion for.
+    pub(super) ran: Option<String>,
+    /// The status of the last search, or of the widget that read a key.
+    pub(super) read_status: i32,
     pub(super) widget: String,
     pub(super) keys: Vec<u8>,
+    /// A key had a widget since the last call of the redraw hook.
+    pub(super) key_ran: bool,
     pub(super) terminal_pending: (usize, fn() -> usize),
     pub(super) queued: usize,
     pub(super) pushed_keys: Vec<Vec<u8>>,
@@ -162,6 +255,11 @@ pub(crate) struct Editor {
     pub(super) recursion: usize,
     /// The subshell level it edits in: a subshell of a widget has no active editor.
     pub(crate) level: u32,
+    /// The scope of the widget's own function, which has the parameters: a
+    /// local there is no other one.
+    pub(crate) scope: usize,
+    /// The first prompt of the line is made: it sees none of the parameters.
+    pub(super) prompting: bool,
     pub(super) prompts: Option<(String, String)>,
     pub(super) prompt_status: i32,
     pub(super) vared_prompts: Option<(String, String)>,
@@ -184,10 +282,15 @@ pub(crate) struct Editor {
     pub(super) pending: Option<String>,
     pub(super) search: Option<Search>,
     pub(super) named: Option<String>,
+    /// The keymap before the prompt for a command.
+    pub(super) named_map: String,
     pub(super) last_named: String,
-    pub(super) operator: Option<(String, usize)>,
-    force_line: Option<bool>,
-    find_operator: Option<String>,
+    pub(super) operator: Option<Operator>,
+    pub(super) moving: Option<Box<Motion>>,
+    /// A widget of the user reads the keys of a builtin widget.
+    pub(super) within: bool,
+    /// Where history-search-backward came to, and for which text.
+    searched: Option<(usize, usize, String)>,
     pub(super) visual: Option<bool>,
     pub(super) redraw: bool,
     pub(super) deferred_paint: bool,
@@ -195,6 +298,7 @@ pub(crate) struct Editor {
     pub(super) trash: bool,
     pub(super) vichange: bool,
     pub(super) message: String,
+    pub(super) predisplay: String,
     pub(super) postdisplay: String,
     pub(super) regions: Vec<Vec<u8>>,
     pub(super) menu: Option<super::completion::Menu>,
@@ -212,6 +316,10 @@ pub(crate) struct Editor {
     pub(super) computil: super::computil::State,
     undo: Vec<Change>,
     redo: Vec<Change>,
+    /// The number of the last change.
+    changes: usize,
+    /// The running widget has recorded a change.
+    chained: bool,
     /// The line as the running widget found it: edits since then are not yet
     /// on the undo list (UNDO_CHANGE_NO and undo N record them).
     pub(super) base: Option<Line>,
@@ -219,11 +327,11 @@ pub(crate) struct Editor {
     current: usize,
     pub(super) overwrite: bool,
     insert_start: usize,
-    vi_group: Option<Line>,
+    /// The number of the last change before the text that is being inserted.
+    vi_start: Option<usize>,
     recording: Option<ViChange>,
     previous: Option<ViChange>,
     replaying: bool,
-    vi_undo_start: usize,
     last_yank: Option<Yank>,
     pub(super) pasted: Option<Range<usize>>,
     pub(super) register: Option<char>,
@@ -233,7 +341,7 @@ pub(crate) struct Editor {
     last_find: Option<(String, char)>,
     goal_col: Option<usize>,
     remaining_lines: i32,
-    dispatch: Dispatch,
+    pub(super) dispatch: Dispatch,
     pub(super) bell_requested: bool,
 }
 #[derive(Clone)]
@@ -273,7 +381,7 @@ impl Editor {
             add("region", 20, span);
         }
         if let Some(search) = &self.search
-            && !search.vi
+            && search.active()
             && let Some(span) = &search.matched
         {
             add("isearch", 20, span.clone());
@@ -289,6 +397,19 @@ impl Editor {
             add("paste", 15, span.clone());
         }
         regions.extend_from_slice(&self.regions);
+        // $PREDISPLAY stands before the line, and `P` counts from its start.
+        let before = self.predisplay.chars().count();
+        for region in &mut regions {
+            if before > 0
+                && let Ok(text) = std::str::from_utf8(region)
+                && let Some((start, rest)) = text.split_once(' ')
+                && let Some((end, rest)) = rest.split_once(' ')
+                && let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>())
+            {
+                let (start, end) = (start.saturating_add(before), end.saturating_add(before));
+                *region = format!("{start} {end} {rest}").into_bytes();
+            }
+        }
         regions
     }
 
@@ -300,12 +421,23 @@ impl Editor {
         } else if self.menu.as_ref().is_some_and(|menu| menu.selecting()) {
             self.menu = None;
             self.message.clear();
-        } else if self.named.take().is_none() {
-            match self.search.take() {
-                Some(search) if !search.vi => self.line = search.origin,
+        } else if self.named.take().is_some() {
+            self.map = std::mem::take(&mut self.named_map);
+        } else {
+            let search = self.search.take();
+            if let Some(search) = &search {
+                self.map.clone_from(&search.map);
+                self.read_status = -1;
+            }
+            match search {
+                Some(search) if !search.vi => {
+                    self.line = search.origin;
+                    self.last = search.widget;
+                }
                 _ => {
                     self.result = Outcome::Interrupt;
                     // A recursive edit goes back to the widget that began it.
+                    self.moving = None;
                     return self.pending.take().is_some() | self.operator.take().is_some();
                 }
             }
@@ -335,7 +467,7 @@ impl Editor {
     ) -> Self {
         let line = Line::new(initial, event);
         Self {
-            vi_group: vi.then(|| line.clone()),
+            vi_start: vi.then_some(0),
             recording: vi.then(|| ViChange {
                 keys: if overwrite {
                     b"R".to_vec()
@@ -349,14 +481,20 @@ impl Editor {
             }),
             previous: None,
             replaying: false,
+            changes: usize::from(!line.text.is_empty()),
+            chained: false,
             undo: Change::between(&Line::new("", event), &line)
                 .into_iter()
                 .collect(),
             line,
             map: "main".into(),
             last: String::new(),
+            before: String::new(),
+            ran: None,
+            read_status: 0,
             widget: String::new(),
             keys: vec![],
+            key_ran: false,
             prebuffer: prebuffer.into(),
             terminal_pending: (0, || 0),
             queued: 0,
@@ -367,6 +505,8 @@ impl Editor {
             prefix: false,
             recursion: 0,
             level: 0,
+            scope: 0,
+            prompting: false,
             prompts: None,
             prompt_status: 0,
             vared_prompts: None,
@@ -384,10 +524,12 @@ impl Editor {
             pending: None,
             search: None,
             named: None,
+            named_map: String::new(),
             last_named: String::new(),
             operator: None,
-            force_line: None,
-            find_operator: None,
+            moving: None,
+            within: false,
+            searched: None,
             visual: None,
             redraw: false,
             deferred_paint: false,
@@ -395,6 +537,7 @@ impl Editor {
             trash: false,
             vichange: false,
             message: String::new(),
+            predisplay: String::new(),
             postdisplay: String::new(),
             regions: vec![],
             menu: None,
@@ -407,7 +550,6 @@ impl Editor {
             list_pager: None,
             computil: Default::default(),
             base: None,
-            vi_undo_start: 0,
             redo: vec![],
             drafts: BTreeMap::new(),
             current: event,
@@ -432,9 +574,39 @@ impl Editor {
         }
     }
     pub(super) fn remember(&mut self, old: Line) {
-        if let Some(change) = Change::between(&old, &self.line) {
+        if let Some(mut change) = Change::between(&old, &self.line) {
             self.redo.clear();
+            self.changes += 1;
+            change.number = self.changes;
+            change.joined = std::mem::replace(&mut self.chained, true);
             self.undo.push(change);
+        }
+    }
+    /// The last change of a widget. All that it did is undone together.
+    pub(super) fn end_changes(&mut self, old: Line) {
+        self.remember(old);
+        self.chained = false;
+    }
+    /// The line as it is now is not the widget's doing.
+    fn rebase(&mut self) {
+        if let Some(base) = &mut self.base {
+            base.clone_from(&self.line);
+        }
+    }
+    /// What the running widget did so far becomes a change of its own.
+    pub(crate) fn settle(&mut self) {
+        if let Some(base) = self.base.take() {
+            self.remember(base);
+            self.base = Some(self.line.clone());
+        }
+    }
+    /// The changes of one insertion are undone together.
+    fn join_changes(&mut self) {
+        if let Some(start) = self.vi_start.take() {
+            let changes = self.undo.iter_mut().rev();
+            for change in changes.take_while(|change| change.number > start + 1) {
+                change.joined = true;
+            }
         }
     }
     pub(super) fn record_keys(&mut self, w: &str) {
@@ -485,6 +657,13 @@ impl Editor {
             change.keys.extend(&self.keys);
         }
     }
+    /// The same for a builtin widget that one of the user calls: `.` then
+    /// types the key of that one again.
+    pub(super) fn record_called(&mut self, w: &str) {
+        if self.recording.is_none() {
+            self.record_keys(w);
+        }
+    }
     pub(super) fn record_literal(&mut self, keys: &[u8]) {
         if let Some(change) = &mut self.recording {
             change.keys.extend(keys);
@@ -493,7 +672,9 @@ impl Editor {
     pub(super) fn finish_change(&mut self, ok: bool) {
         // A shell widget can observe or use an end-of-line position between
         // nested zle calls. Enforce command-mode bounds on return to the loop.
-        self.clamp_vi();
+        if !self.within {
+            self.clamp_vi();
+        }
         if std::mem::take(&mut self.vichange) {
             // A widget asked to be the change `.` repeats. Keep the key that
             // invoked it, not the insert that was open when the line started.
@@ -540,7 +721,8 @@ impl Editor {
     pub(crate) fn has_parameter(name: &str) -> bool {
         matches!(
             name,
-            "POSTDISPLAY"
+            "PREDISPLAY"
+                | "POSTDISPLAY"
                 | "PENDING"
                 | "KEYS_QUEUED_COUNT"
                 | "region_highlight"
@@ -563,7 +745,18 @@ impl Editor {
                 | "LASTWIDGET"
                 | "KEYMAP"
                 | "KEYS"
+                | "CONTEXT"
+                | "ZLE_STATE"
+                | "LASTSEARCH"
+                | "LASTABORTEDSEARCH"
+                | "ISEARCHMATCH_ACTIVE"
+                | "ISEARCHMATCH_START"
+                | "ISEARCHMATCH_END"
         )
+    }
+    /// The number of the event that is edited.
+    pub(crate) fn event(&self) -> usize {
+        self.current
     }
     /// Whether a completion function runs, so that `compadd` can add matches.
     #[cfg(windows)]
@@ -571,8 +764,12 @@ impl Editor {
         self.matches.is_some()
     }
     pub(crate) fn parameter(&self, name: &str) -> Option<Parameter> {
+        if self.prompting {
+            return None;
+        }
         let l = &self.line;
         let s: String = match name {
+            "PREDISPLAY" => self.predisplay.clone(),
             "POSTDISPLAY" => self.postdisplay.clone(),
             "PENDING" => (self.terminal_pending.0 + (self.terminal_pending.1)()).to_string(),
             "KEYS_QUEUED_COUNT" => {
@@ -588,6 +785,7 @@ impl Editor {
             "LBUFFER" => l.text[..l.cursor].iter().collect(),
             "RBUFFER" => l.text[l.cursor..].iter().collect(),
             "CURSOR" => l.cursor.to_string(),
+            "MARK" if self.moving.as_ref().is_some_and(|m| !m.marked) => "-1".into(),
             "MARK" => l.mark.to_string(),
             "HISTNO" => l.event.to_string(),
             "NUMERIC" => self.numeric?.to_string(),
@@ -605,13 +803,39 @@ impl Editor {
                 .front()
                 .map(|(text, _)| text.iter().collect())
                 .unwrap_or_default(),
-            "UNDO_CHANGE_NO" => (self.undo.len()
+            "UNDO_CHANGE_NO" => (self.changes
                 + usize::from(self.base.as_ref().is_some_and(|b| b.text != l.text)))
             .to_string(),
             "PREBUFFER" => self.prebuffer.clone(),
             "WIDGET" => self.widget.clone(),
+            "LASTWIDGET" if self.last.is_empty() => self.before.clone(),
             "LASTWIDGET" => self.last.clone(),
             "KEYMAP" => self.map.clone(),
+            "CONTEXT" if self.vared_prompts.is_some() => "vared".into(),
+            "CONTEXT" if self.prebuffer.is_empty() => "start".into(),
+            "CONTEXT" => "cont".into(),
+            "ZLE_STATE" => {
+                let history = match self.memory.local_history {
+                    true => "localhistory",
+                    false => "globalhistory",
+                };
+                let mode = if self.overwrite {
+                    "overwrite"
+                } else {
+                    "insert"
+                };
+                let mut words = [history, mode];
+                words.sort();
+                words.join(" ")
+            }
+            "LASTSEARCH" => self.memory.last_search.clone(),
+            "LASTABORTEDSEARCH" => self.memory.last_aborted.clone(),
+            "ISEARCHMATCH_ACTIVE" => {
+                let active = self.search.as_ref().is_some_and(Search::active);
+                u8::from(active).to_string()
+            }
+            "ISEARCHMATCH_START" => self.memory.match_span.start.to_string(),
+            "ISEARCHMATCH_END" => self.memory.match_span.end.to_string(),
             "KEYS" => {
                 return Some(Parameter {
                     data: Data::Scalar(self.keys.clone()),
@@ -633,6 +857,9 @@ impl Editor {
                 | "SUFFIX_START"
                 | "SUFFIX_END"
                 | "UNDO_CHANGE_NO"
+                | "ISEARCHMATCH_ACTIVE"
+                | "ISEARCHMATCH_START"
+                | "ISEARCHMATCH_END"
         );
         Some(Parameter {
             numeric_value: if num {
@@ -652,6 +879,11 @@ impl Editor {
                     | "SUFFIX_START"
                     | "SUFFIX_END"
                     | "UNDO_CHANGE_NO"
+                    | "CONTEXT"
+                    | "ZLE_STATE"
+                    | "LASTSEARCH"
+                    | "LASTABORTEDSEARCH"
+                    | "ISEARCHMATCH_ACTIVE"
             ),
             number: if num {
                 Numeric::Integer(10)
@@ -661,9 +893,15 @@ impl Editor {
             ..Default::default()
         })
     }
-    pub(crate) fn set(&mut self, name: &str, value: &Data, h: &History) -> Option<Result<()>> {
-        if name == "POSTDISPLAY" {
-            self.postdisplay = String::from_utf8_lossy(&value.clone().scalar()).into();
+    /// Set a parameter, except HISTNO: that one calls a hook.
+    pub(crate) fn set(&mut self, name: &str, value: &Data) -> Option<Result<()>> {
+        if let "PREDISPLAY" | "POSTDISPLAY" = name {
+            let text = String::from_utf8_lossy(&value.clone().scalar()).into_owned();
+            if name == "PREDISPLAY" {
+                self.predisplay = text;
+            } else {
+                self.postdisplay = text;
+            }
             return Some(Ok(()));
         }
         if name == "region_highlight" {
@@ -683,7 +921,6 @@ impl Editor {
                 | "CURSOR"
                 | "MARK"
                 | "NUMERIC"
-                | "HISTNO"
                 | "REGION_ACTIVE"
                 | "CUTBUFFER"
         ) {
@@ -704,28 +941,39 @@ impl Editor {
                 l.cursor = l.cursor.min(l.text.len());
                 l.mark = l.mark.min(l.text.len());
             }
-            "LBUFFER" => l.splice(0..l.cursor, &s.chars().collect::<Vec<_>>()),
+            "LBUFFER" => {
+                l.text.splice(0..l.cursor, s.chars());
+                l.cursor = s.chars().count();
+                l.mark = l.mark.min(l.text.len());
+            }
             "RBUFFER" => {
-                let at = l.cursor;
-                l.splice(at..l.text.len(), &s.chars().collect::<Vec<_>>());
-                l.cursor = at;
+                l.text.splice(l.cursor.., s.chars());
+                l.mark = l.mark.min(l.text.len());
             }
             "CURSOR" => l.cursor = p.min(l.text.len()),
-            "MARK" => l.mark = p.min(l.text.len()),
+            "MARK" => self.set_mark(p.min(self.line.text.len())),
             "NUMERIC" => self.numeric = Some(n),
             "REGION_ACTIVE" => self.visual = (n != 0).then_some(n == 2),
             "CUTBUFFER" => {
                 self.memory.ring.pop_front();
                 self.memory.ring.push_front((s.chars().collect(), false));
             }
-            "HISTNO" => {
-                if !self.visit(h, p) {
-                    return Some(Err(Fault::error("no such history event")));
-                }
-            }
             _ => unreachable!(),
         }
         Some(Ok(()))
+    }
+    /// Set a parameter to what it was, or empty. False if it is not one that
+    /// can be set.
+    pub(crate) fn restore(&mut self, name: &str, value: Option<&Data>) -> bool {
+        if name == "NUMERIC" && value.is_none() {
+            self.numeric = None;
+            return true;
+        }
+        if value.is_none() && matches!(name, "CURSOR" | "MARK" | "REGION_ACTIVE") {
+            return true;
+        }
+        let empty = Data::Array(vec![]);
+        self.set(name, value.unwrap_or(&empty)).is_some()
     }
     fn suffix_length(&self) -> usize {
         self.auto_suffix.as_ref().map_or(0, |s| s.length)
@@ -812,13 +1060,21 @@ impl Editor {
             }
         }
     }
-    fn begin_insert(&mut self) {
-        self.map = "main".into();
-        self.insert_start = self.line.cursor;
-        if self.vi_group.is_none() {
-            self.vi_group = Some(self.line.clone());
-            self.vi_undo_start = self.undo.len();
+    /// Change the keymap, as selectkeymap does. The user's hook gets the old one.
+    pub(super) fn select_keymap(&mut self, name: &str, hook: &mut Hook) {
+        if self.map != name {
+            let old = std::mem::replace(&mut self.map, name.into());
+            hook(self, "zle-keymap-select", Some(&old));
         }
+    }
+    /// The change of a command that goes on in insert mode begins here.
+    fn begin_change(&mut self) {
+        self.vi_start.get_or_insert(self.changes);
+    }
+    fn begin_insert(&mut self, hook: &mut Hook) {
+        self.begin_change();
+        self.select_keymap("main", hook);
+        self.insert_start = self.line.cursor;
     }
     fn paste(&mut self, after: bool, vi: bool) -> bool {
         if self.register == Some('_') {
@@ -964,8 +1220,7 @@ impl crate::Shell<'_> {
     }
 
     /// The key loop needs success or failure, but a called widget can also
-    /// return the signed number of lines left to travel. A motion supplied
-    /// by zle -U belongs to the operator before control returns to its caller.
+    /// return the signed number of lines left to travel.
     pub(crate) fn run_zle_command(
         &mut self,
         args: &[Vec<u8>],
@@ -975,7 +1230,6 @@ impl crate::Shell<'_> {
         let Some(editor) = self.editor.as_mut() else {
             return self.zle_command(args, fds);
         };
-        let pending = editor.operator.is_some();
         let saved = editor.dispatch;
         editor.dispatch = if in_vared {
             Dispatch::Vared
@@ -1014,30 +1268,11 @@ impl crate::Shell<'_> {
             return Ok(code);
         }
         let remaining = std::mem::take(&mut e.remaining_lines);
-        if code != 0 {
-            return Ok(if remaining != 0 { remaining } else { code });
-        }
-        if pending || e.operator.is_none() {
-            return Ok(code);
-        }
-        if e.pushed_keys.is_empty() {
-            return Ok(code);
-        }
-        let Some(mut map) = state.keymaps.shared(&e.map) else {
-            return Ok(code);
-        };
-        if let Some(local) = state.keymaps.get("viopp") {
-            std::sync::Arc::make_mut(&mut map).extend(local.clone());
-        }
-        // The prefix is still in NUMERIC during a nested call.
-        e.operator.as_mut().unwrap().1 = 1;
-        let super::WidgetGot::Key(super::input::Key::Bound(_, super::Binding::Widget(motion))) =
-            self.widget_read(super::WidgetRead::Key(map), fds)?
-        else {
-            self.editor.as_mut().unwrap().operator = None;
-            return Ok(1);
-        };
-        self.invoke(&motion, &[], fds)
+        Ok(if code != 0 && remaining != 0 {
+            remaining
+        } else {
+            code
+        })
     }
 }
 
@@ -1051,8 +1286,15 @@ fn region_entry(raw: &[u8]) -> Vec<u8> {
     let (Some(start), Some(end), Some(spec)) = (fields.next(), fields.next(), fields.next()) else {
         return raw.to_vec();
     };
+    // A comma can stand before the memo, with or without a blank.
+    let at = spec.windows(6).position(|part| part == b",memo=");
+    let (spec, memo) = at.map_or((spec, None), |at| (&spec[..at], Some(&spec[at + 1..])));
+    let spec = spec.strip_suffix(b",").unwrap_or(spec);
     let mut entry = [start, end, spec].join(&b' ');
-    if let Some(memo) = fields.next().and_then(|f| f.strip_prefix(b"memo=")) {
+    if let Some(memo) = memo
+        .or(fields.next())
+        .and_then(|f| f.strip_prefix(b"memo="))
+    {
         entry.extend_from_slice(b" memo=");
         entry.extend(memo.iter().take_while(|b| **b != b','));
     }
@@ -1071,6 +1313,8 @@ fn region_entries_keep_one_memo_up_to_its_end() {
         ("0 4 fg=green memo=a fifth", "0 4 fg=green memo=a"),
         ("0 4 fg=green memo=so\0me", "0 4 fg=green memo=so"),
         ("0 4 bold", "0 4 bold"),
+        ("0 4 fg=green, memo=a", "0 4 fg=green memo=a"),
+        ("0 4 fg=green,memo=a", "0 4 fg=green memo=a"),
     ] {
         assert_eq!(region_entry(raw.as_bytes()), kept.as_bytes(), "{raw}");
     }

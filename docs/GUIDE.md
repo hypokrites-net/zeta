@@ -195,6 +195,7 @@ this off.
 - **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
 - **Arguments of `cmd`:** What follows `cmd /c` is cmd's own command text, as in PowerShell. A word without spaces reaches it bare, so `&`, `|`, `<`, `>`, `^` and `%` in it act there, even if they were quoted for zeta: `cmd /c echo 'a&b'` runs `b`. Put cmd's own `^` before them, as in `cmd /c echo 'a^&b'`, and take care with file names that hold such characters. Arguments of a batch file that is called by its name arrive as text.
 - **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using a hidden part of the file (`file:zeta.x`, an alternate data stream of NTFS) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
+- **`/dev/null` and `/dev/tty`** work in redirections. The second is the console: `read x </dev/tty` in a widget of the line editor reads a line that is typed.
 - **Time zone:** Without `TZ` zeta shows the time of the zone that is set in Windows. An exported `TZ` such as
   `CET-1CEST,M3.5.0,M10.5.0/3` or `UTC0` counts as in zsh. For a name such as `Europe/Berlin` Windows has no table, and zeta
   keeps to the zone of Windows.

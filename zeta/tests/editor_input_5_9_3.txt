@@ -1,0 +1,447 @@
+# vared
+: bindkey -v; all keymap-select line-init line-finish history-line-set; bindkey -N mine viins; bindkey -N cmine vicmd
+> x=ab; vared x; note $x^M
+= line-init accept-line main () $'' 0 0
+= line-finish accept-line main () $'x=ab; vared x; note $x' 22 0
+= line-init zle-line-finish main () $'ab' 2 0
+> c\e
+= keymap-select self-insert vicmd (main) $'abc' 3 0
+> ^F
+= snap vi-cmd-mode vicmd () $'abc' 2 0
+> ^M
+= line-finish accept-line vicmd () $'abc' 2 0
+= abc
+= line-init zle-line-finish main () $'' 0 0
+> x=ab; vared -M mine -m cmine x; note $x^M
+= line-finish accept-line main () $'x=ab; vared -M mine -m cmine x; note $x' 39 0
+= line-init zle-line-finish main () $'ab' 2 0
+> d\e
+= keymap-select self-insert vicmd (main) $'abd' 3 0
+> ^F
+= snap vi-cmd-mode vicmd () $'abd' 2 0
+> i
+= keymap-select snap main (vicmd) $'abd' 2 0
+> ^M
+= line-finish accept-line main () $'abd' 2 0
+= abd
+= line-init zle-line-finish main () $'' 0 0
+
+# vared and the end of the history
+: bindkey -e; bindkey '^T' end-of-history; all history-line-set; x=abc
+> vared x^M
+> ^A
+> ^T
+= history-line-set beginning-of-line main () $'abc' 3 0
+> ^F
+= snap end-of-history main () $'abc' 3 0
+> ^M
+
+# vared -h and the end of the history
+: bindkey -e; bindkey '^T' end-of-history; all history-line-set; x=abc
+> vared -h x^M
+> ^A
+> ^T
+= history-line-set beginning-of-line main () $'abc' 3 0
+> ^F
+= snap end-of-history main () $'abc' 3 0
+> ^P
+= history-line-set snap main () $'vared -h x' 10 -1
+> ^F
+= snap up-line-or-history main () $'vared -h x' 10 -1
+> ^T
+= history-line-set snap main () $'abc' 3 0
+> ^M
+
+# vared and vi-fetch-history
+: bindkey -v; bindkey -a '^T' vi-fetch-history; all history-line-set; x=abc
+> vared x^M
+> \e0
+> ^F
+= snap vi-digit-or-beginning-of-line vicmd () $'abc' 0 0
+> ^T
+> ^F
+= snap vi-fetch-history vicmd () $'abc' 0 0
+> 2^T
+> ^F
+= snap vi-fetch-history vicmd () $'abc' 0 0
+> ^M
+
+# HISTCMD in vared
+: bindkey -e; w() { note $WIDGET $HISTNO $HISTCMD }; zle -N w; bindkey '^T' w; x=abc; zle -N zle-line-init w; f() { note f $HISTCMD; }
+> ^T
+= zle-line-init 5 5
+= w 5 5
+> f^M
+= f 5
+= zle-line-init 6 6
+> note a $HISTCMD; vared x; note b $HISTCMD^M
+= a 6
+= zle-line-init 6 6
+> ^T
+= w 6 6
+> ^M
+= b 6
+= zle-line-init 7 7
+> vared -h x^M
+= zle-line-init 8 8
+> ^T
+= w 8 8
+> ^P
+> ^T
+= w 7 8
+> ^M
+= zle-line-init 8 8
+
+# vared and the redraw hook
+: bindkey -e; all line-pre-redraw; q() { zle -D zle-line-pre-redraw }; zle -N q; bindkey '^T' q; y=
+> vared y^M
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'v' 1 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'va' 2 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'var' 3 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'vare' 4 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'vared' 5 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'vared ' 6 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'vared y' 7 0
+= line-pre-redraw accept-line main (zle-line-pre-redraw) $'vared y' 7 0
+> a
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'a' 1 0
+> b
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'ab' 2 0
+> ^M
+= line-pre-redraw accept-line main (zle-line-pre-redraw) $'ab' 2 0
+
+# a widget has no input
+: bindkey -e; p() { $SHELL_UNDER_TEST -fc 'while read -r x; do print $x; done; print end' }
+: w() { p >>$OUT; x=old; read x; note "read $? <$x>"; x=$(p); note "sub $? <$x>"; (p) >>$OUT; read -u 0 x; note "u0 $?"; [[ -t 0 ]]; note "t $?"; print x >&0; note "write $?"; }; zle -N w; bindkey '^T' w
+> ab^T
+= end
+= read 1 <>
+= sub 0 <end>
+= end
+= u0 1
+= t 1
+= write 0
+> c^F
+= snap self-insert main () $'abc' 3 0
+
+# cat has no input
+! unix
+: bindkey -e; w() { cat; note "cat $?"; x=$(cat); note "sub $? <$x>"; cat | cat; note "pipe $?"; note $(readlink /proc/self/fd/0); (cat); note "subsh $?"; sh -c 'cat; echo end' >>$OUT; }; zle -N w; bindkey '^T' w
+> ab^T
+= cat 0
+= sub 0 <>
+= pipe 0
+= /dev/null
+= subsh 0
+= end
+> c^F
+= snap self-insert main () $'abc' 3 0
+
+# read -k in a widget
+: bindkey -e; w() { local x=old; read -k x; note "$? ${(qqqq)x}" }; zle -N w; bindkey '^T' w
+> ^Ta
+= 0 $'a'
+> ^T^M
+= 0 $'\r'
+> ^T
+> ^M
+= 0 $'\r'
+> ^T^J
+= 0 $'\n'
+> ^Té
+= 0 $'é'
+> ^T
+> é
+= 0 $'é'
+> ^T^D
+= 0 $'\004'
+> ^T\e[A
+= 0 $'\033'
+> ^F
+= snap self-insert main () $'[A' 2 0
+
+# read -k and a null character
+! unix
+: bindkey -e; w() { local x=old; read -k x; note "$? ${(qqqq)x}" }; zle -N w; bindkey '^T' w
+> ^T^@
+= 0 $'\0'
+
+# read -k with a count, a delimiter and a redirection
+: bindkey -e; w() { local x=old; read -k 3 x; note "$? ${(qqqq)x}"; read -k 2 x </dev/tty; note "$? ${(qqqq)x}"; read -k1 x </dev/null; note "$? ${(qqqq)x}"; read -d x -k 2 x; note "$? ${(qqqq)x}"; read -k 0 x; note "$? ${(qqqq)x}"; }; zle -N w; bindkey '^T' w
+> ^T
+> a^Mc
+= 0 $'a\rc'
+> d
+> e
+= 0 $'de'
+> f
+= 0 $'f'
+> gx
+= 0 $'gx'
+> h
+= 0 $'h'
+> ^F
+= snap w main () $'' 0 0
+
+# read -q in a widget
+: bindkey -e; w() { local x=old; read -q x; note "$? ${(qqqq)x}"; read -q; note "$? $REPLY" }; zle -N w; bindkey '^T' w
+> ^T
+> y
+= 0 $'y'
+> Y
+= 0 y
+> ^T
+> n^M
+= 1 $'n'
+= 1 n
+> ^T
+> qy
+= 1 $'n'
+= 0 y
+> ^F
+= snap w main () $'' 0 0
+
+# read -k and pushed keys
+: bindkey -e; w() { local x=old; zle -U abc; read -k 2 x; note "$? ${(qqqq)x}" }; zle -N w; bindkey '^T' w
+> ^T
+= 0 $'ab'
+> ^F
+= snap self-insert main () $'c' 1 0
+> ^Txyz
+= 0 $'ab'
+> ^F
+= snap self-insert main () $'ccxyz' 5 0
+
+# read with a timeout
+: bindkey -e; w() { local x=old; read -t 0.05 -k x; note "$? ${(qqqq)x}"; read -t 0.05 -q x; note "$? ${(qqqq)x}"; x=old; read -t -k x; note "$? ${(qqqq)x}"; x=old; read -t 0.05 -k 2 x; note "$? ${(qqqq)x}"; x=old; read -t 0.05 x; note "$? ${(qqqq)x}"; }; zle -N w; bindkey '^T' w; v() { local x=old; read -t 5 -k 2 x; note "$? ${(qqqq)x}"; }; zle -N v; bindkey '^Y' v
+> ^T
+= 1 $''
+= 2 $'n'
+= 1 $''
+= 1 $''
+= 1 $''
+> sleep 0.5
+> ^Y
+> a
+> b
+= 0 $'ab'
+> ^F
+= snap v main () $'' 0 0
+
+# read from the terminal by name
+: bindkey -e; w() { local x=old; read x </dev/tty; note "$? ${(qqqq)x}" }; zle -N w; bindkey '^T' w
+> ^T
+> abc^M
+= 0 $'abc'
+> d^M
+> e^F
+= snap self-insert main () $'e' 1 0
+
+# a program that reads the terminal by name
+: bindkey -e; w() { local x; x=$($SHELL_UNDER_TEST -fc 'print -u2 r; read x; print "<$x>"' </dev/tty 2>>$OUT); note $x; }; zle -N w; bindkey '^T' w
+> ^T
+= r
+> abc^M
+= <abc>
+> d^F
+= snap self-insert main () $'d' 1 0
+
+# programs that read the terminal by name
+! unix
+: bindkey -e; w() { local x; x=$(head -n 1 </dev/tty); note "$? ${(qqqq)x}"; x=$(dd bs=1 count=1 2>/dev/null </dev/tty | od -An -c); note $x; x=$(sh -c 'read x; echo "<$x>"' </dev/tty); note $x; }; zle -N w; bindkey '^T' w
+> ^T
+> abc^M
+= 0 $'abc'
+> sleep 0.2
+> ^M
+=   \n
+> sleep 0.2
+> d
+> e^M
+= <de>
+> sleep 0.2
+> ^F
+= snap w main () $'' 0 0
+
+# a program that sets the terminal itself
+! unix
+: bindkey -e; w() { local x; x=$(sh -c 's=$(stty -g </dev/tty); stty raw -echo </dev/tty; dd bs=1 count=2 2>/dev/null </dev/tty | od -An -c; stty "$s" </dev/tty'); note $x; }; zle -N w; bindkey '^T' w
+> ^T
+> sleep 0.3
+> a^M
+=    a  \r
+> sleep 0.3
+> ^F
+= snap w main () $'' 0 0
+> x^M
+> sleep 0.2
+> ^F
+= snap accept-line main () $'' 0 0
+
+# read -k in a subshell of a widget
+: bindkey -e; w() { local x; x=$(read -k y; print -r -- "$? ${(qqqq)y}"); note $x; (read -k y; note "$? ${(qqqq)y}"); }; zle -N w; bindkey '^T' w
+> ^T
+> a
+= 0 $'a'
+> b
+= 0 $'b'
+> ^F
+= snap w main () $'' 0 0
+
+# vared in a widget
+: bindkey -e; w() { local x=abc; vared x; note "$? $x" }; zle -N w; bindkey '^T' w
+> ^T
+= 1 abc
+> d^M
+> ^F
+= snap accept-line main () $'' 0 0
+
+# the input of hooks, completions, called widgets and commands
+: bindkey -e; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; zle -N zle-line-init i; i() { h init }; zle-line-finish() { h finish }; zle -N zle-line-finish; zmodload zsh/complist; c() { h comp; compadd x }; zle -C comp complete-word c; bindkey '^T' comp; w() { h w; x=$(h sub); print -r -- $x >>$OUT; u; zle v }; u() { h u }; v() { h v }; zle -N v; zle -N w; bindkey '^Y' w
+> ^T
+= init zle-line-init 1
+= comp comp 1
+> ^Y
+= w w 1
+= sub w 1
+= 
+= u w 1
+= v w 1
+> ^U
+> :^M
+= finish zle-line-finish 1
+= init zle-line-init 1
+> h line^M
+= finish zle-line-finish 1
+= line  0
+= init zle-line-init 1
+
+# the input of a trap in a widget
+! unix
+: bindkey -e; TRAPUSR1() { [[ -t 0 ]]; note "trap $WIDGET $?" }; k() { kill -USR1 $$ }; zle -N k; bindkey '^K' k
+> ^K
+= trap k 1
+> a^F
+= snap self-insert main () $'a' 1 0
+
+# the input of handlers
+: bindkey -e; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; f() { h fd; zle -F $1; exec {fd}<&-; }; g() { h fdw; zle -F $1; exec {fe}<&-; }; zle -N g; exec {fd}< <(print x); zle -F $fd f; exec {fe}< <(print x); zle -F -w $fe g
+> :
+= fd  0
+= fdw g 1
+> ^F
+= snap self-insert main () $':' 1 0
+
+# the input of sched
+: bindkey -e; zmodload zsh/sched; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; sched +1 h sched
+> :
+> sleep 1.5
+= sched  0
+> ^F
+= snap self-insert main () $':' 1 0
+
+# keys read in a handler of a descriptor
+: bindkey -e; f() { zle -F $1; exec {fd}<&-; local x; read -k x; note "$? ${(qqqq)x}"; }; w() { exec {fd}< <(print x); zle -F $fd f }; zle -N w; bindkey '^T' w
+> ^T
+> a
+= 0 $'a'
+> b^F
+= snap self-insert main () $'b' 1 0
+
+# keys read in a trap
+! unix
+: bindkey -e; TRAPUSR1() { local x; read -k x; note "$? ${(qqqq)x}"; }; w() { (sleep 0.1; kill -USR1 $$) & }; zle -N w; bindkey '^T' w; unsetopt monitor
+> ^T
+> sleep 0.3
+> a
+= 0 $'a'
+> b^F
+= snap self-insert main () $'b' 1 0
+
+# keys read in a recursive edit
+: bindkey -e; w() { zle recursive-edit; note "$? ${(qqqq)BUFFER} ${(q)KEYS}"; read -k x; note ${(qqqq)x}; }; zle -N w; bindkey '^T' w
+> a^T
+> b^M
+= 0 $'ab' $'\r'
+> c
+= $'c'
+> d^F
+= snap self-insert main () $'abd' 3 0
+
+# message and list while a widget reads
+: bindkey -e; w() { local x; zle -R "sure?" one two; read -k x; note ${(qqqq)x}; zle -M done }; zle -N w; bindkey '^T' w
+> a^T
+> y
+= $'y'
+> b^F
+= snap self-insert main () $'ab' 2 0
+
+# closed input
+! unix
+: bindkey -e; w() { [[ -t 0 ]]; note "t $?"; cat; note "cat $?"; read -k x; note "$? $x"; }; zle -N w; bindkey '^T' w; exec 9<&0 0<&-
+> a^T
+= t 1
+= cat 1
+> y
+= 0 y
+> b^F
+= snap self-insert main () $'ab' 2 0
+
+# errors before a line and in accept-line
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; bindkey '^X' accept-line; precmd() { note "pre" }; zle-line-init() { note i; : ${x:?no} }; zle -N zle-line-init; accept-line() { : /nonexist*; zle .accept-line }; zle -N accept-line
+> note one^X
+= pre
+= i
+= one
+= pre
+= i
+> note two^T^X
+= note two|8|self-insert
+= two
+= pre
+= i
+
+# exec in a widget
+: bindkey -e; w() { exec </dev/tty; note "in" }; zle -N w; bindkey '^Y' w; v() { read x; note "read $?" }; zle -N v; bindkey '^U' v; u() { exec </dev/null }; zle -N u; bindkey '^O' u; bindkey '^X' accept-line
+> ^Y
+= in
+> ^U
+= read 1
+> ^O
+> read y; note "got $y"^X
+> sleep 0.2
+> abc^M
+= got abc
+> v; read z; note "z $z"^X
+> sleep 0.2
+> def^M
+= read 0
+> sleep 0.2
+> ghi^M
+= z ghi
+
+# keys of zle -U and a subshell of a widget
+: bindkey -e; w() { local x; zle -U a; x=$(read -k y; print -r -- "$? $y"); note "$x" }; zle -N w; bindkey '^T' w
+> ^T
+> b
+= 0 b
+> c^F
+= snap self-insert main () $'ac' 2 0
+
+# the end of vared and an abort
+: bindkey -e; b() { note begin }; f() { note "end $BUFFER" }; zle -N b; zle -N f; v() { local x=abc; vared -i b -f f x; note "$? $x" }
+> v^M
+= begin
+> d^M
+= end abcd
+= 0 abcd
+> v^M
+= begin
+> e^G
+> ^F
+= snap send-break main () $'' 0 0
+> v^M
+= begin
+> e^M
+= end abce
+= 0 abce

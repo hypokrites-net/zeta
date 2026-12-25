@@ -1,0 +1,855 @@
+# operators and motions of keys
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER='one two (three) four'; CURSOR=${NUMERIC:-0}; MARK=0; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> ^X
+> dj^T^X
+> dk^T^X
+> yj^T^X
+> d+^T^X
+> 4^Xd+^T^X
+> fod;^T^X
+> fofod,^T^X
+> fod2;^T^X
+> 5^Xma0
+> d`a^T^X
+> 5^Xma0
+> d'a^T^X
+> 4^Xd'a^T^X
+> d`b^T^X
+> f(d%^T^X
+> 14^Xd%^T^X
+> d%^T^X
+> 16^Xd%^T^X
+> dG^T^X
+> 4^XdG^T^X
+> 4^Xdge^T^X
+> 4^XdgE^T^X
+> 4^Xdb^T^X
+> 3^XcW^T
+> ^Xcw^T
+> ^X3^Xcw^T
+> ^Xc2w^T
+> ^X2cw^T
+> ^Xce^T
+> ^X6^XcE^T
+> ^X2dd^T^X
+> 2yy^T^X
+> d2d^T^X
+> dvj^T^X
+> dVw^T^X
+> dvw^T^X
+> d2vw^T^X
+> dV2w^T^X
+> 3^Xd0^T^X
+> 3^Xd^^T^X
+> d$^T^X
+> 3^Xd|^T^X
+> d5|^T^X
+> dl^T^X
+> dh^T^X
+> 3^Xd2h^T^X
+> d99l^T^X
+> d^G^T^X
+> d\e^T^X
+> >>^T^X
+> >w^T^X
+> 3^X>j^T^X
+> gUw^T^X
+> gUU^T^X
+> g~~^T^X
+> 9^Xgu0^T^X
+> 9^XgUF ^T^X
+> diw^T^X
+> d2aw^T^X
+> diW^T^X
+> dia^T^X
+> d2ia^T^X
+> 20^Xdiw^T^X
+> df^T^X
+> dtr^T^X
+> 8^XdTe^T^X
+> 8^XdFe^T^X
+> dfz^T^X
+> df\e^T^X
+> r\e^T^X
+> f\e^T^X
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-yank
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd one twur|6|0|o (three) fo|vi-delete
+= vicmd one twour|6|0|o (three) f|vi-delete
+= vicmd one two (three) four|6|0||vi-delete
+= vicmd wo (three) four|0|0|one t|vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two  four|8|0|(three)|vi-delete
+= vicmd one two  four|8|0|(three)|vi-delete
+= vicmd  four|0|0|one two (three)|vi-delete
+= vicmd one two (three) four|16|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd ontwo (three) four|2|0|e |vi-delete
+= vicmd ontwo (three) four|2|0|e |vi-delete
+= vicmd two (three) four|0|0|one |vi-delete
+= vicmd one two (three) four|3|0||vi-change
+= main  two (three) four|0|0|one|vi-change
+= main onetwo (three) four|3|0| |vi-change
+= main  (three) four|0|0|one two|vi-change
+= main  (three) four|0|0|one two|vi-change
+= main  two (three) four|0|0|one|vi-change
+= main one tw four|6|0|o (three)|vi-change
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-yank
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd two (three) four|0|0|one |vi-delete
+= vicmd (three) four|0|0|one two |vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd |0|0| two (three) four|vi-delete
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd two (three) four|0|0|one |vi-delete
+= vicmd ne two (three) four|0|0|o|vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd o two (three) four|1|0|ne|vi-delete
+= vicmd |0|0|one two (three) four|vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd 	one two (three) four|1|0||vi-indent
+= vicmd one two (three) four|0|0||vi-indent
+= vicmd one two (three) four|3|0||vi-indent
+= vicmd ONE two (three) four|0|0||vi-up-case
+= vicmd ONE TWO (THREE) FOUR|0|0||vi-up-case
+= vicmd ONE TWO (THREE) FOUR|0|0||vi-oper-swap-case
+= vicmd one two (three) four|0|0||vi-down-case
+= vicmd one two (three) four|7|0||vi-up-case
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd (three) four|0|0|one two |vi-delete
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd  two (three) four|0|0|one|vi-delete
+= vicmd one two (three) |15|0|four|vi-delete
+= vicmd ree) four|0|0|one two (th|vi-delete
+= vicmd one(three) four|3|0| two |vi-delete
+= vicmd on(three) four|2|0|e two |vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-replace-chars
+= vicmd one two (three) four|0|0||vi-find-next-char
+
+# operators and motions over several lines
+: bindkey -v; h() { note "$KEYMAP ${(q+)BUFFER}|$CURSOR|$MARK|${(q+)CUTBUFFER}|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER=$'one two\n  three {\nfour }\n\nfive'; CURSOR=${NUMERIC:-0}; MARK=0; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> 12^X
+> dj^T^X
+> 12^Xdk^T^X
+> 12^Xyk^T^X
+> 12^Xyj^T^X
+> 12^X2dd^T^X
+> 12^X5dd^T^X
+> 12^X4dd^T^X
+> 12^Xd2j^T^X
+> 12^XdG^T^X
+> 12^Xd1G^T^X
+> 12^Xdgg^T^X
+> 12^XyG^T^X
+> 12^Xd+^T^X
+> 12^Xd-^T^X
+> 12^XV^T
+> jd^T^X
+> 16^Xd%^T^X
+> 24^Xd%^T^X
+> 5^Xdw^T^X
+> 5^Xd2w^T^X
+> 5^Xcw^T
+> ^X25^Xdw^T^X
+> 26^Xdd^T^X
+> 26^Xcc^T
+> ^X12^Xcj^T
+> ^X12^X>>^T^X
+> 12^X>j^T^X
+> 12^X>3>^T^X
+> 12^XgUj^T^X
+> 12^XgUU^T^X
+> 12^Xdvj^T^X
+> 12^XdVw^T^X
+> 12^Xdvk^T^X
+> 27^Xdk^T^X
+> 27^Xd-^T^X
+> 27^X>-^T^X
+= vicmd $'four }\n\nfive'|0|0|$'one two\n  three {'|vi-delete
+= vicmd $'four }\n\nfive'|0|0|$'one two\n  three {'|vi-delete
+= vicmd $'one two\n  three {\nfour }\n\nfive'|4|0|$'one two\n  three {'|vi-yank
+= vicmd $'one two\n  three {\nfour }\n\nfive'|12|0|$'  three {\nfour }'|vi-yank
+= vicmd $'one two\n\nfive'|8|0|$'  three {\nfour }'|vi-delete
+= vicmd $'one two\n  three {\nfour }\n\nfive'|12|0|''|vi-delete
+= vicmd 'one two'|0|0|$'  three {\nfour }\n\nfive'|vi-delete
+= vicmd $'one two\nfive'|8|0|$'  three {\nfour }\n'|vi-delete
+= vicmd 'one two'|0|0|$'  three {\nfour }\n\nfive'|vi-delete
+= vicmd 'one two'|0|0|$'  three {\nfour }\n\nfive'|vi-delete
+= vicmd $'four }\n\nfive'|0|0|$'one two\n  three {'|vi-delete
+= vicmd $'one two\n  three {\nfour }\n\nfive'|12|0|$'  three {\nfour }\n\nfive'|vi-yank
+= vicmd $'one two\n\nfive'|8|0|$'  three {\nfour }'|vi-delete
+= vicmd $'four }\n\nfive'|0|0|$'one two\n  three {'|vi-delete
+= vicmd $'one two\n  three {\nfour }\n\nfive'|12|12|''|visual-line-mode
+= vicmd $'one two\n\nfive'|8|8|$'  three {\nfour }'|vi-delete
+= vicmd $'one two\n  three \n\nfive'|15|0|$'{\nfour }'|vi-delete
+= vicmd $'one two\n  three \n\nfive'|15|0|$'{\nfour }'|vi-delete
+= vicmd $'one tthree {\nfour }\n\nfive'|5|0|$'wo\n  '|vi-delete
+= vicmd $'one t{\nfour }\n\nfive'|5|0|$'wo\n  three '|vi-delete
+= main $'one t\n  three {\nfour }\n\nfive'|5|0|wo|vi-change
+= vicmd $'one two\n  three {\nfour }\n\nfive'|25|0|''|vi-delete
+= vicmd $'one two\n  three {\nfour }\n'|25|0|five|vi-delete
+= main $'one two\n  three {\nfour }\n\n'|26|0|five|vi-change
+= main $'one two\n\n\nfive'|8|0|$'  three {\nfour }'|vi-change
+= vicmd $'one two\n\t  three {\nfour }\n\nfive'|11|0|''|vi-indent
+= vicmd $'one two\n\t  three {\n\tfour }\n\nfive'|11|0|''|vi-indent
+= vicmd $'one two\n\t  three {\n\tfour }\n\nfive'|11|0|''|vi-indent
+= vicmd $'one two\n  THREE {\nFOUR }\n\nfive'|8|0|''|vi-up-case
+= vicmd $'one two\n  THREE {\nfour }\n\nfive'|8|0|''|vi-up-case
+= vicmd $'one two\n  th }\n\nfive'|12|0|$'ree {\nfour'|vi-delete
+= vicmd $'one two\nfour }\n\nfive'|8|0|'  three {'|vi-delete
+= vicmd $'one ree {\nfour }\n\nfive'|4|0|$'two\n  th'|vi-delete
+= vicmd $'one two\n  three {\nfour }'|18|0|$'\nfive'|vi-delete
+= vicmd $'one two\n  three {\nfour }'|18|0|$'\nfive'|vi-delete
+= vicmd $'one two\n  three {\nfour }\n\n\tfive'|25|0|''|vi-indent
+
+# a widget that calls one which reads a key
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER='one two (three) four'; CURSOR=${NUMERIC:-0}; MARK=0; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+: f1() { zle vi-find-next-char; note "f $? $CURSOR $LASTWIDGET $WIDGET $KEYS" }; f2() { zle vi-replace-chars; note "r $? $BUFFER" }; f3() { zle quoted-insert; note "q $? ${(q)BUFFER}" }; f4() { zle vi-set-buffer; note "b $?"; zle vi-yank-whole-line; zle .vi-put-after; note $BUFFER }; f5() { zle vi-delete; note "d $? $BUFFER|$CURSOR $LASTWIDGET $WIDGET ${(q)KEYS} $NUMERIC $KEYMAP" }; f6() { zle vi-change; note "c $? $BUFFER $KEYMAP $LASTWIDGET" }
+: f7() { zle -f nolast vi-delete; note "$? $LASTWIDGET" }; f8() { zle vi-delete -n 2; note "$? $BUFFER $NUMERIC" }; f9() { zle vi-delete -w; note "$? $BUFFER" }
+: for i in 1 2 3 4 5 6 7 8 9; do zle -N f$i; bindkey -a "g$i" f$i; done; bindkey '^V' f3; bindkey -a y vi-yank
+> ^X
+> g1o^T^X
+> g1h^T^X
+> 2g1o^T^X
+> g1z^T^X
+> dg1h^T^X
+> dg1z^T^X
+> g2X^T^X
+> 2g2Y^T^X
+> g4bx^T^X
+> g5w^T
+> u^T^X
+> g5g5^T^X
+> g52w^T^X
+> 3^Xg5\e^T^X
+> 3^Xg5$^T^X
+> g5fe^T^X
+> g5tz^T^X
+> g5iw^T^X
+> g5vw^T^X
+> g6w^T
+> new\e^T
+> .^T^X
+> g5w^T
+> .^T
+> .^T^X
+> g6wnew\e^T
+> w.^T^X
+> g7w^T^X
+> g8w^T^X
+> 3g8w^T^X
+> g9w^T^X
+> dg5w^T^X
+> A^Vq^T
+> ^V^A^T^X
+= f 0 6 vi-find-next-char f1 g1
+= vicmd one two (three) four|6|0||f1
+= f 0 10 vi-find-next-char f1 g1
+= vicmd one two (three) four|10|0||f1
+= f 0 17 vi-find-next-char f1 g1
+= vicmd one two (three) four|17|0||f1
+= f 1 0 vi-find-next-char f1 g1
+= vicmd one two (three) four|0|0||f1
+= f 0 11 vi-find-next-char f1 g1
+= vicmd ree) four|0|0|one two (th|vi-delete
+= f 1 0 vi-find-next-char f1 g1
+= vicmd one two (three) four|0|0||vi-delete
+= r 0 Xne two (three) four
+= vicmd Xne two (three) four|0|0||f2
+= r 0 YYe two (three) four
+= vicmd YYe two (three) four|1|0||f2
+= b 0
+= one two (three) four
+= one two (three) four
+= vicmd one two (three) four
+= ne two (three) four|21|0|o|vi-delete-char
+= d 0 two (three) four|0 vi-delete f5 w  vicmd
+= vicmd two (three) four|0|0|one |f5
+= vicmd one two (three) four|0|0|one |undo
+= d 0 |0 vi-delete f5 g5  vicmd
+= vicmd |0|0|one two (three) four|f5
+= d 0 (three) four|0 vi-delete f5 w  vicmd
+= vicmd (three) four|0|0|one two |f5
+= d 1 one two (three) four|3 vi-delete f5 $'\033'  vicmd
+= vicmd one two (three) four|3|0||f5
+= d 0 one|3 vi-delete f5 \$  vicmd
+= vicmd one|2|0| two (three) four|f5
+= d 0  two (three) four|0 vi-delete f5 f  vicmd
+= vicmd  two (three) four|0|0|one|f5
+= d 1 one two (three) four|0 vi-delete f5 t  vicmd
+= vicmd one two (three) four|0|0||f5
+= d 0  two (three) four|0 vi-delete f5 iw  vicmd
+= vicmd  two (three) four|0|0|one|f5
+= d 0 two (three) four|0 vi-delete f5 w  vicmd
+= vicmd two (three) four|0|0|one |f5
+= c 0  two (three) four main vi-change
+= main  two (three) four|0|0|one|f6
+= vicmd new two (three) four|2|0|one|vi-cmd-mode
+= c 0 ne two (three) four main vi-change
+= main ne two (three) four|2|0|w|f6
+= vicmd nenew two (three) four|4|0|w|vi-cmd-mode
+= d 0 two (three) four|0 vi-delete f5 w  vicmd
+= vicmd two (three) four|0|0|one |f5
+= d 0 (three) four|0 vi-delete f5 w  vicmd
+= vicmd (three) four|0|0|two |f5
+= d 0 three) four|0 vi-delete f5 w  vicmd
+= vicmd three) four|0|0|(|f5
+= c 0  two (three) four main vi-change
+= vicmd new two (three) four|2|0|one|vi-cmd-mode
+= c 0 new  (three) four main vi-change
+= vicmd new new (three) four|6|0|two|vi-cmd-mode
+= 1 t
+= vicmd one two (three) four|4|0||vi-forward-word
+= 0 (three) four 
+= vicmd (three) four|0|0|one two |f8
+= 0 (three) four 3
+= vicmd (three) four|0|0|one two |f8
+= 0 two (three) four
+= vicmd two (three) four|0|0|one |f9
+= d 0 two (three) four|0 vi-delete f5 w  vicmd
+= vicmd one two (three) four|0|0|one |vi-delete
+= q 0 one\ two\ \(three\)\ fourq
+= main one two (three) fourq|21|0||f3
+= q 0 one\ two\ \(three\)\ fourq$'\001'
+= main one two (three) fourq|22|0||f3
+
+# keys that are typed ahead and an interrupt
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER='one two (three) four'; CURSOR=${NUMERIC:-0}; MARK=0; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+: g1() { zle -U w; zle vi-delete; note "$? $BUFFER" }; g2() { zle -U ox; zle vi-find-next-char; note "$? $CURSOR" }; g3() { zle -U 'fox'; zle vi-delete; note "$? $BUFFER" }; g4() { zle vi-delete; note no }; g5() { zle vi-find-next-char; note no }
+: for i in 1 2 3 4 5; do zle -N g$i; bindkey -a "g$i" g$i; done
+> ^X
+> g1^T^X
+> g2^T^X
+> g3^T^X
+> g4^C
+> ^X
+> g5^C
+> ^X
+> d^C
+> ^X^T
+= 0 two (three) four
+= vicmd two (three) four|0|0|one |g1
+= 0 6
+= vicmd one tw (three) four|6|0|o|vi-delete-char
+= 0  (three) four
+= vicmd (three) four|0|0| |vi-delete-char
+= vicmd one two (three) four|0|0||t
+
+# more motions of the user
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER='one two (three) four'; CURSOR=${NUMERIC:-0}; MARK=0; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t; zle-keymap-select() { note "k $KEYMAP $WIDGET $LASTWIDGET $BUFFER" }; zle -N zle-keymap-select
+: m1() { CURSOR=5; note "$MARK $NUMERIC $LASTWIDGET $WIDGET" }; m2() { zle vi-forward-word; note "$CURSOR" }; m3() { zle vi-forward-word-end; note "$CURSOR" }; m4() { CURSOR=3; return 1 }; m5() { BUFFER=x$BUFFER; CURSOR=3 }; m6() { MARK=2; CURSOR=6; note $MARK }; m7() { :; }; m8() { zle select-in-word; note "$MARK $CURSOR $REGION_ACTIVE" }; m9() { zle vi-down-line-or-history; note "$CURSOR $?" }; m0() { zle set-mark-command; CURSOR+=3; note "$MARK $REGION_ACTIVE" }
+: for i in 1 2 3 4 5 6 7 8 9 0; do zle -N m$i; bindkey -a "g$i" m$i; done
+> ^X
+> dg1^T^X
+> 2dg1^T^X
+> d2g1^T^X
+> 2d2g1^T^X
+> yg1^T^X
+> 9^Xyg1^T^X
+> cg2^T
+> ^Xdg2^T^X
+> dg3^T^X
+> cg3^T
+> ^Xdg4^T^X
+> dg5^T^X
+> dg6^T^X
+> yg6^T^X
+> dg7^T^X
+> 5^Xdg8^T^X
+> 4^Xdg9^T^X
+> dg0^T^X
+> dVg1^T^X
+> cg1ab\e^T^X
+> d^G^T^X
+> dg^T^T^X
+= k vicmd zle-keymap-select accept-line one two (three) four
+= -1  t m1
+= vicmd wo (three) four|0|0|one t|vi-delete
+= -1 2 digit-argument m1
+= vicmd wo (three) four|0|0|one t|vi-delete
+= -1 2 digit-argument m1
+= vicmd wo (three) four|0|0|one t|vi-delete
+= -1 4 digit-argument m1
+= vicmd wo (three) four|0|0|one t|vi-delete
+= -1  t m1
+= vicmd one two (three) four|0|0|one t|vi-yank
+= -1  t m1
+= vicmd one two (three) four|5|0|wo (|vi-yank
+= 3
+= k main zle-keymap-select m2  two (three) four
+= main  two (three) four|0|0|one|vi-change
+= k vicmd zle-keymap-select h one two (three) four
+= 4
+= vicmd two (three) four|0|0|one |vi-delete
+= 3
+= vicmd  two (three) four|0|0|one|vi-delete
+= 3
+= k main zle-keymap-select m3  two (three) four
+= main  two (three) four|0|0|one|vi-change
+= k vicmd zle-keymap-select h one two (three) four
+= vicmd one two (three) four|3|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+= 2
+= vicmd ono (three) four|2|0|e tw|vi-delete
+= 2
+= vicmd one two (three) four|2|0|e tw|vi-yank
+= vicmd one two (three) four|0|0||vi-delete
+= 4 7 0
+= vicmd one  (three) four|4|0|two|vi-delete
+= 0 0
+= vicmd |0|0|one two (three) four|vi-delete
+= 0 1
+= vicmd  two (three) four|0|0|one|vi-delete
+= -1  visual-line-mode m1
+= vicmd |0|0|one two (three) four|vi-delete
+= -1  t m1
+= k main zle-keymap-select m1 wo (three) four
+= k vicmd zle-keymap-select self-insert abwo (three) four
+= vicmd abwo (three) four|1|0|one t|vi-cmd-mode
+= vicmd one two (three) four|0|0||vi-delete
+= vicmd one two (three) four|0|0||vi-delete
+
+# a text object of the user
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: ob() { local -i open close n=0; local want=$KEYS[-1]; if [[ $want == '"' ]]; then open=${BUFFER[(i)$want]} close=${BUFFER[(I)$want]}; else open=${BUFFER[(i)\(]} close=${BUFFER[(i)\)]}; fi; (( open > $#BUFFER )) && return 1; if [[ $KEYS[-2] == a ]]; then (( MARK = open - 1, CURSOR = close )); else (( MARK = open, CURSOR = close - 1 )); fi; (( REGION_ACTIVE )) && (( CURSOR-- )); return 0 }
+: zle -N ob; for m in visual viopp; do for c in {a,i}{'(','"'}; do bindkey -M $m $c ob; done; done
+> print (one two) "three four"\e0
+> fo
+> ci(^T
+> X\e^T
+> $
+> di"^T
+> u
+> da"^T
+> u
+> 0fX
+> va(^T
+> d^T
+> yi(^T
+= main print () "three four"|7|0|one two|vi-change
+= vicmd print (X) "three four"|7|0|one two|vi-cmd-mode
+= vicmd print (X) ""|11|0|three four|vi-delete
+= vicmd print (X) |9|0|"three four"|vi-delete
+= vicmd print (X) "three four"|8|6|"three four"|ob
+= vicmd print  "three four"|6|6|(X)|vi-delete
+= vicmd print  "three four"|6|6|(X)|vi-yank
+
+# a widget that puts signs around a motion
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: around() { local cut=$CUTBUFFER at key; zle .vi-change || return; at=$CURSOR; zle .vi-cmd-mode; read -k 1 key; CUTBUFFER=$key$CUTBUFFER$key; if (( CURSOR == 0 )); then zle .vi-put-before -n 1; else zle .vi-put-after -n 1; fi; CUTBUFFER=$cut CURSOR=$at }
+: change() { local MARK=$MARK CURSOR=$CURSOR key; read -k 1 key; (( MARK = ${BUFFER[(i)$key]}, CURSOR = ${BUFFER[(I)$key]} )); read -k 1 key; BUFFER[MARK]=$key; BUFFER[CURSOR]=$key; CURSOR=MARK }
+: zle -N around; zle -N change; bindkey -a ys around; bindkey -a cs change; bindkey -M visual S around
+> one two (three) four\e0
+> yse"^T
+> cs"'^T
+> wyst(!^T
+> ysz^T
+> vlS+^T
+= vicmd "one" two (three) four|0|0||around
+= vicmd 'one' two (three) four|1|1||change
+= vicmd 'one!' two !(three) four|4|1||around
+= vicmd 'one!' two !(three) four|4|1||around
+= vicmd 'one+!'+ two !(three) four|4|4||around
+
+# a prompt in a widget
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$LASTWIDGET|$PREDISPLAY" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: ask() { local -i n=$UNDO_CHANGE_NO s; () { local before="$PREDISPLAY$BUFFER$POSTDISPLAY"; local +h LBUFFER=$2; local +h RBUFFER=$3; local +h PREDISPLAY="$before/$1"; local +h POSTDISPLAY=; local NUMERIC; unset NUMERIC; zle split-undo; zle recursive-edit -K main; s=$?; (( s )) || REPLY=$BUFFER } "$@"; zle undo $n; return s }
+: a() { local REPLY; zle .vi-change; note "$? $BUFFER $KEYMAP"; ask "!"; note "$? $REPLY|$BUFFER $KEYMAP" }; zle -N a; bindkey -a X a
+: b() { local REPLY; ask "say: " in it; note "$? $REPLY|$BUFFER $KEYMAP" }; zle -N b; bindkey -a Y b; bindkey '^Y' b; c() { zle recursive-edit; note "$? $BUFFER"; }; zle -N c; bindkey -a Z c
+> one two^Y
+> abc^T^M
+> ^T
+> \eY
+> xyz^M
+> ^T
+> Xb
+> abc^M
+> ^T
+> \eZ
+> iabc^M
+> ^T
+= main inabcit|5|self-insert|one two/say: 
+= 0 inabcit|one two main
+= main one two|7|b|
+= 0 inxyzit|one two vicmd
+= vicmd one two|6|b|
+= 0 one o main
+= 0 abc|one o main
+= main one o|4|a|
+= 0 oneabc o
+= main oneabc o|6|c|
+
+# a widget that changes whole lines
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$MARK|$CUTBUFFER|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: up() { (( REGION_ACTIVE )) || zle -U V; zle .vi-change || return; local at=$CURSOR; zle .vi-cmd-mode; CUTBUFFER=${(U)CUTBUFFER}; zle .vi-put-after -n 1; CURSOR=$at }; zle -N up; bindkey -a '!' up; bindkey -M visual '!' up
+> print abc 13\e0w
+> !w^T
+> u^T
+> ve!^T
+= vicmd PRINT ABC 13|0|0|PRINT ABC 13|up
+= vicmd print abc 13|6|0|PRINT ABC 13|undo
+= vicmd print ABC 13|6|6|ABC|up
+
+# local parameters of the editor
+: b() { note "$BUFFER|$CURSOR|$MARK|${NUMERIC-unset}|$CUTBUFFER|$POSTDISPLAY|$PREDISPLAY|$REGION_ACTIVE|$region_highlight" }; zle -N b; bindkey '^E' b
+: c1() { local CURSOR=1; b }; c2() { local MARK=1; b }; c3() { local BUFFER=abc; b }; c4() { local BUFFER=abc CURSOR=1; b }; c5() { local CURSOR; b; }; c6() { local LBUFFER=x; b }; c7() { CURSOR=1 b; }; c8() { MARK=1 b; }; c9() { local -h CURSOR=q; b; CURSOR=7; }
+: c0() { local BUFFER=abc CURSOR=1 MARK=2 NUMERIC=3 CUTBUFFER=x POSTDISPLAY=y PREDISPLAY=z REGION_ACTIVE=1; local -a region_highlight=("0 1 bold"); b }; n() { local NUMERIC; b; unset NUMERIC; b; NUMERIC=4; b }
+: a() { MARK=3; CURSOR=2; b; for i in {1..9} 0; do c$i; b; done; n; b }; zle -N a; bindkey '^Y' a
+> one two^Y^E
+= one two|2|3|unset||||0|
+= one two|1|3|unset||||0|
+= one two|2|3|unset||||0|
+= one two|2|1|unset||||0|
+= one two|2|3|unset||||0|
+= abc|2|3|unset||||0|
+= one two|2|3|unset||||0|
+= abc|1|3|unset||||0|
+= one two|2|3|unset||||0|
+= one two|0|3|unset||||0|
+= one two|2|3|unset||||0|
+= xe two|1|3|unset||||0|
+= one two|2|3|unset||||0|
+= one two|1|3|unset||||0|
+= one two|2|3|unset||||0|
+= one two|2|1|unset||||0|
+= one two|2|3|unset||||0|
+= one two|q|3|unset||||0|
+= one two|2|3|unset||||0|
+= abc|1|2|3|x|y|z|1|0 1 bold
+= one two|2|3|unset||||0|
+= one two|2|3|0||||0|
+= one two|2|3|unset||||0|
+= one two|2|3|4||||0|
+= one two|2|3|unset||||0|
+= one two|2|3|unset||||0|
+
+# local parameters in the widget's own function
+: b() { note "$BUFFER|$CURSOR|$MARK" }; zle -N b; bindkey '^E' b; a() { local CURSOR=1 MARK=2; b }; c() { local BUFFER=qrs; b; () { local BUFFER=tuv; b }; b }; d() { zle a; b; zle e; b }; e() { local MARK=1; f }; f() { local MARK=0; b }; for w in a c d e; do zle -N $w; done; bindkey '^Y' a; bindkey '^O' c; bindkey '^U' d
+> one two^Y^E
+> ^O^E
+> two three^U^E
+= one two|1|2
+= one two|1|2
+= qrs|1|2
+= tuv|1|2
+= qrs|1|2
+= qrs|1|2
+= qtwo threers|1|2
+= qtwo threers|1|2
+= qtwo threers|1|0
+= qtwo threers|1|1
+= qtwo threers|1|1
+
+# parameters of the editor that are unset
+: b() { note "$BUFFER|$CURSOR|$MARK|${NUMERIC-unset}|$CUTBUFFER|$POSTDISPLAY|$PREDISPLAY|$#region_highlight" }; zle -N b; bindkey '^E' b
+: a() { CUTBUFFER=ab POSTDISPLAY=x PREDISPLAY=y NUMERIC=3; region_highlight=("0 1 bold"); b; unset CUTBUFFER POSTDISPLAY PREDISPLAY NUMERIC region_highlight; b; unset BUFFER; b }; zle -N a; bindkey '^Y' a
+> one two^Y
+> ^E
+> x^E
+= one two|7|0|3|ab|x|y|1
+= one two|7|0|unset||||0
+= |0|0|unset||||0
+= |0|0|unset||||0
+= x|1|0|unset||||0
+
+# the number of a change
+: bindkey -v; h() { note "$KEYMAP $BUFFER|$CURSOR|$UNDO_CHANGE_NO" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h; a() { n=$UNDO_CHANGE_NO }; zle -N a; bindkey '^Y' a; bindkey -a '^Y' a; b() { zle undo $n; note "$?" }; zle -N b; bindkey '^U' b; bindkey -a '^U' b; bindkey '^X' split-undo
+> one^T
+> ^Y^Xtwo^T
+> ^U^T
+> two\e^T
+> ^Yx^T
+> .^T
+> ^U^T
+= main one|3|3
+= main onetwo|6|6
+= 0
+= main one|3|6
+= vicmd onetwo|5|9
+= vicmd onetw|4|10
+= vicmd onet|3|11
+= 0
+= vicmd onetwo|5|11
+
+# the memo of a highlight
+: a() { local s; for s in "0 4 fg=green, memo=x" "0 4 fg=green,memo=x" "0 4 bold memo=x"; do region_highlight=($s); note "$region_highlight"; done }; zle -N a; bindkey '^Y' a
+> one two^Y
+= 0 4 fg=green memo=x
+= 0 4 fg=green memo=x
+= 0 4 bold memo=x
+
+# a hook shortens the line during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$MARK|$LASTWIDGET" }; zle -N h; bindkey '^T' h; zle-history-line-set() { BUFFER=${BUFFER%?} }; zle -N zle-history-line-set; zle-isearch-update() { note "u $LBUFFER" }; zle -N zle-isearch-update
+> abc^R
+> ^G^T
+> x^T
+> ^R
+> on
+> ^M
+> ^T
+= u abc
+= ab|2|0|history-incremental-search-backward
+= abx|3|0|self-insert
+= u abx
+= u echo tw
+= u echo 
+= |0|0|history-incremental-search-backward
+
+# a hook empties the line during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$MARK|$LASTWIDGET" }; zle -N h; bindkey '^T' h; zle-history-line-set() { BUFFER= }; zle -N zle-history-line-set
+> abc^R
+> e^T
+> x^T
+> ^P^T
+> ^N^T
+= |0|0|history-incremental-search-backward
+= x|1|0|self-insert
+= |0|0|up-line-or-history
+= |0|0|down-line-or-history
+
+# a hook edits by itself during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; n=0; zle-history-line-set() { (( n++ )) || { zle recursive-edit; note "r $?" } }; zle -N zle-history-line-set
+> ^R
+> o
+> z^M
+> ^T
+> ^T
+= r 0
+= echo twoz|7|history-incremental-search-backward
+= echo twoz|7|h
+
+# an operator behind another name
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; zle -A vi-delete orig-del; f() { zle orig-del; note "$? $WIDGET" }; zle -N vi-delete f
+> one two\e0
+> dw^T
+> dd^T
+> x^T
+= 0 vi-delete
+= two|0|vi-delete
+= 0 vi-delete
+= |0|vi-delete
+= |0|vi-delete-char
+
+# a hook with an error of the shell
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET|$KEYMAP" }; zle -N h; bindkey '^T' h; bindkey -a '^T' h; zle-isearch-update() { note "u $BUFFER"; : ${x:?no} }; zle -N zle-isearch-update; zle-keymap-select() { note "k"; : ${x:?no} }; zle -N zle-keymap-select; w() { zle -K vicmd; note after }; zle -N w; bindkey '^Y' w
+> ab^R
+> e
+> c
+> ^E^T
+> ^Y^T
+= u ab
+= u print three
+= u echo two
+= echo two|8|end-of-line|main
+= k
+= after
+= echo two|7|w|vicmd
+
+# a trap that fails and a widget that waits
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; TRAPINT() { note T; return $((128+$1)) }; w() { zle vi-find-next-char; note no }; zle -N w; bindkey '^Y' w; v() { zle history-incremental-search-backward; note no }; zle -N v; bindkey '^U' v; x() { zle vi-delete; note no }; zle -N x; bindkey '^O' x
+> ab^Y^C
+> cd^U^C
+> ef^O^C
+> gh^T
+= T
+= T
+= T
+= gh|2|self-insert
+
+# undo over a move in the history
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$((HISTNO-HISTCMD))" }; zle -N h; bindkey '^T' h; bindkey '^X' undo; w() { local n=$UNDO_CHANGE_NO; LBUFFER+=x; zle up-history; LBUFFER+=y; note "$BUFFER"; zle undo $n; note "$?" }; zle -N w; bindkey '^Y' w; v() { LBUFFER+=a; n=$UNDO_CHANGE_NO; LBUFFER+=b }; zle -N v; bindkey '^U' v
+> abc^Y^T
+= print threey
+= 0
+= abc|3|0
+
+# changes of one widget are undone together
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$((HISTNO-HISTCMD))" }; zle -N h; bindkey '^T' h; bindkey '^X' undo; v() { LBUFFER+=a; n=$UNDO_CHANGE_NO; LBUFFER+=b }; zle -N v; bindkey '^U' v; w() { LBUFFER+=1; zle up-history; LBUFFER+=2 }; zle -N w; bindkey '^Y' w; bindkey '^O' redo
+> d^U^T
+> ^X^T
+> ^O^T
+> ^X^T
+> ^X^T
+> ab^Y^T
+> ^X^T
+= dab|3|0
+= d|1|0
+= dab|3|0
+= d|1|0
+= |0|0
+= print three2|12|-1
+= ab|2|0
+
+# the builtin widget runs when that of the user fails
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; backward-char() { note try; : /nonexist*; note no }; zle -N backward-char; bindkey '^B' backward-char; w() { zle backward-char; note "$? $CURSOR" }; zle -N w; bindkey '^Y' w
+> abc^B^T
+> ^Y^T
+= try
+= abc|2|backward-char
+= try
+= 0 1
+= abc|1|w
+
+# paste after an operator
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; w() { zle vi-delete; note "$? $BUFFER" }; zle -N w; bindkey -a gw w
+> one two\e0
+> d\e[200~foo\e[201~^T
+> w^T
+> gw\e[200~foo\e[201~^T
+> w^T
+= one two|0|vi-delete
+= one two|4|vi-forward-word
+= 1 one two
+= one two|4|w
+= one two|6|vi-forward-word
+
+# finds of vi
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h
+> axbxcxdx\e0
+> fx^T
+> ;^T
+> ,^T
+> ;^T
+> ,^T
+> 0tx^T
+> ;^T
+> ;^T
+> ,^T
+> $Tx^T
+> ;^T
+> 0d;^T
+> u0tx
+> d;^T
+> u
+> $Fx,^T
+> 0r^M^T
+> f^Vb^T
+> 2,^T
+= axbxcxdx|1|vi-find-next-char
+= axbxcxdx|3|vi-repeat-find
+= axbxcxdx|1|vi-rev-repeat-find
+= axbxcxdx|3|vi-repeat-find
+= axbxcxdx|1|vi-rev-repeat-find
+= axbxcxdx|0|vi-find-next-char-skip
+= axbxcxdx|2|vi-repeat-find
+= axbxcxdx|4|vi-repeat-find
+= axbxcxdx|2|vi-rev-repeat-find
+= axbxcxdx|6|vi-find-prev-char-skip
+= axbxcxdx|4|vi-repeat-find
+= axbxcxdx|0|vi-delete
+= |0|vi-delete
+= |0|vi-rev-repeat-find
+
+# hooks leave the status alone
+: bindkey -v; h() { note "$?" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h; f() { return $1 }; for w i in line-init 3 keymap-select 4 line-pre-redraw 5 isearch-update 6 isearch-exit 7 history-line-set 8; do functions[zle-$w]="f $i"; zle -N zle-$w; done; bindkey '^R' history-incremental-search-backward; bindkey '^X' up-history; bindkey '^Y' accept-line; k() { f 9; zle -K vicmd; note "$?"; f 9; HISTNO=1; note "$?"; f 9; zle up-history; note $? }; zle -N k; bindkey '^O' k
+> ^T
+> a^T
+> \e
+> ^T
+> i^T
+> ^Rpr
+> ^[
+> ^T
+> i^X^T
+> ^O
+> i^Uf 2^Y
+> ^T
+> b^T
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 127
+= 127
+
+# a hook searches during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; bindkey '^R' history-incremental-search-backward; zle-isearch-update() { note "u $LASTSEARCH $BUFFER"; if (( ! n++ )); then zle history-incremental-search-backward one; note "in $? $BUFFER"; fi }; zle -N zle-isearch-update; bindkey -M isearch '^X' accept-search
+> ^R
+> ^G
+> e
+> ^R
+> ^X
+= u  
+= u  
+= u  echo two
+= u  echo one
+= u  echo one
+= in 3 
+= u  print three
+= u  print three
+
+# lines above and below for an operator
+: bindkey -v; h() { note "${(qqqq)BUFFER}|$CURSOR|${(qqqq)CUTBUFFER}|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER=$'  ab cd\n    ef gh\n ij kl'; CURSOR=${NUMERIC:-0}; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> ^X
+> 14^X
+> y-^T
+> 14^X
+> d-^T
+> 5^X
+> y+^T
+> 5^X
+> d+^T
+> 14^X
+> >-^T
+= $'  ab cd\n    ef gh\n ij kl'|2|$'  ab cd\n    ef gh'|vi-yank
+= $' ij kl'|1|$'  ab cd\n    ef gh'|vi-delete
+= $'  ab cd\n    ef gh\n ij kl'|5|$'  ab cd\n    ef gh'|vi-yank
+= $' ij kl'|1|$'  ab cd\n    ef gh'|vi-delete
+= $'\t  ab cd\n\t    ef gh\n ij kl'|3|$''|vi-indent
+
+# r and f with keys of insert mode
+: bindkey -v; h() { note "${(qqqq)BUFFER}|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER=$'ab\ecdxe\efgh'; CURSOR=${NUMERIC:-0}; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> ^X
+> 3^X
+> r^M^T
+> 1^X
+> 3r^M^T
+> ^X
+> f^V^[^T
+> ^X
+> 2f^V^[^T
+> ^X
+> r^V^[^T
+> ^X
+> t^V^[^T
+> ^X
+> fx^T
+> ^X
+> f^[^T
+> ^X
+> r^[^T
+= $'ab\033\ndxe\033fgh'|4|vi-replace-chars
+= $'a\ndxe\033fgh'|2|vi-replace-chars
+= $'ab\033cdxe\033fgh'|2|vi-find-next-char
+= $'ab\033cdxe\033fgh'|7|vi-find-next-char
+= $'\033b\033cdxe\033fgh'|0|vi-replace-chars
+= $'ab\033cdxe\033fgh'|1|vi-find-next-char-skip
+= $'ab\033cdxe\033fgh'|5|vi-find-next-char
+= $'ab\033cdxe\033fgh'|0|vi-find-next-char
+= $'ab\033cdxe\033fgh'|0|vi-replace-chars

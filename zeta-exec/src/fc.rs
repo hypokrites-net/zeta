@@ -368,7 +368,11 @@ impl Shell<'_> {
             .filter(move |event| (event.number as i64) < newest)
     }
     pub(super) fn history_number(&self) -> i64 {
-        self.history_now().newest
+        let newest = self.history_now().newest;
+        // The text of `vared -h` counts as one more.
+        self.editor
+            .as_ref()
+            .map_or(newest, |editor| newest.max(editor.event() as i64))
     }
     pub(super) fn pop_history(&mut self, fds: &Descriptors) -> i32 {
         if self.history_stack.is_empty() {

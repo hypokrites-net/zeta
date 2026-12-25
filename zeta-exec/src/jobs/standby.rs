@@ -443,9 +443,11 @@ impl Shell<'_> {
         let (standby, worker) = selected?;
         let job = standby.job(self, code, fds)?;
         let (reader, _writer) = standby.pipe.lock().unwrap().take()?;
+        let own_input = standby.has(fds, 0);
         let extra: Vec<_> = fds
             .iter()
-            .filter_map(|(&fd, f)| (fd > 2).then_some((fd, f.as_ref()?.clone())))
+            .filter(|&(&fd, _)| fd > 2 || fd == 0 && !own_input)
+            .filter_map(|(&fd, f)| Some((fd, f.as_ref()?.clone())))
             .collect();
         let child = worker.start_editor(&job, &extra)?;
         self.substitution_child(child);
@@ -498,12 +500,17 @@ impl Shell<'_> {
 
 impl Standby {
     fn matches_fds(&self, fds: &Descriptors) -> bool {
-        let stdio = fds
-            .iter()
-            .filter_map(|(&fd, f)| ((0..=2).contains(&fd) && fd != 1).then_some((fd, f.as_ref()?)));
-        stdio
-            .map(|(fd, file)| (fd, Arc::as_ptr(file)))
-            .eq(self.fds.iter().map(|(&fd, f)| (fd, f.as_ptr())))
+        self.has(fds, 2) && (self.has(fds, 0) || Self::input(fds).is_some())
+    }
+    fn has(&self, fds: &Descriptors, fd: i32) -> bool {
+        let file = fds.get(&fd).and_then(Option::as_ref);
+        file.map(Arc::as_ptr) == self.fds.get(&fd).map(std::sync::Weak::as_ptr)
+    }
+    /// An input that can go to the worker with the job, as the `/dev/null` of a
+    /// widget. What a job reads from a terminal depends on job control.
+    fn input(fds: &Descriptors) -> Option<&Arc<File>> {
+        let input = fds.get(&0)?.as_ref()?;
+        (!std::io::IsTerminal::is_terminal(&**input)).then_some(input)
     }
     fn job(&self, sh: &Shell<'_>, code: &[u8], fds: &Descriptors) -> Option<Vec<u8>> {
         if !self.matches_fds(fds) {
@@ -799,6 +806,16 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
+    // The input of a request is not the one that the worker started with, as in
+    // a widget, which reads nothing from the terminal.
+    fn with_input(mut fds: Descriptors) -> Descriptors {
+        let mut input = crate::tests::tempfile().unwrap();
+        input.write_all(b"typed\n").unwrap();
+        input.rewind().unwrap();
+        fds.insert(0, Some(Arc::new(input)));
+        fds
+    }
+
     #[cfg(windows)]
     #[test]
     fn ready_worker_runs_in_job_cwd_with_live_handler_fds() {
@@ -829,9 +846,10 @@ mod tests {
         let (standby, launch) = sh.plan_standby(&fds).unwrap();
         launch().unwrap();
         sh.standby.push_back(Arc::new(standby));
+        let fds = with_input(fds);
         let mut output = sh
             .editor_substitution(
-                b"[[ -f in-job-dir ]] && print -u17 handed; print restored",
+                b"read x; [[ -f in-job-dir ]] && print -u17 handed; print restored $x",
                 &fds,
             )
             .unwrap();
@@ -843,11 +861,34 @@ mod tests {
         assert_eq!(status, 0);
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"restored\n");
+        assert_eq!(bytes, b"restored typed\n");
         bytes.clear();
         (&*handler).rewind().unwrap();
         (&*handler).read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"handed\n");
+    }
+
+    // A file goes to the worker in the place of its input. Another terminal does
+    // not: without job control the request must not read it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standby_takes_another_input_unless_it_is_a_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.worker = Some("simulated".into());
+        sh.owns_process = true;
+        let fds = Descriptors::new();
+        let (standby, _launch) = sh.plan_standby(&fds).unwrap();
+        assert!(standby.matches_fds(&fds));
+        assert!(standby.matches_fds(&with_input(fds.clone())));
+        let mut options = File::options();
+        let terminal = options.read(true).write(true).open("/dev/ptmx").unwrap();
+        let terminal = Some(Arc::new(terminal));
+        assert!(!standby.matches_fds(&Descriptors::from([(0, terminal)])));
+        let errors = with_input(fds).remove(&0).unwrap();
+        assert!(!standby.matches_fds(&Descriptors::from([(2, errors)])));
     }
 
     // On Linux an editor request runs on a ready standby worker instead
@@ -902,9 +943,10 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         sh.editor = Some(crate::zle::test_editor());
+        let fds = with_input(fds);
         let mut output = sh
             .substitution_reader(
-                b"[[ -f in-job-dir ]] && print -u17 handed; print restored",
+                b"read x; [[ -f in-job-dir ]] && print -u17 handed; print restored $x",
                 &fds,
             )
             .unwrap();
@@ -917,7 +959,7 @@ mod tests {
         assert_eq!(status, 0);
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"restored\n");
+        assert_eq!(bytes, b"restored typed\n");
         bytes.clear();
         (&*handler).rewind().unwrap();
         (&*handler).read_to_end(&mut bytes).unwrap();

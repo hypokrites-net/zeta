@@ -3410,8 +3410,8 @@ fn widget_lists_region_highlight_at_its_own_level() {
 #[test]
 fn vared_redraw_hook_follows_each_executed_key() {
     // The nested editor loop vared uses runs zle-line-pre-redraw as the main
-    // one does: after each executed key, not at the first refresh and not
-    // once the line is accepted.
+    // one does: after each executed key, Enter too, and not at the first
+    // refresh.
     let mut s = session();
     eval(
         &mut s,
@@ -3433,7 +3433,7 @@ fn vared_redraw_hook_follows_each_executed_key() {
     let value = s.shell.vared_edit(b"", &edit, &s.fds, &mut t).unwrap();
     assert_eq!(value.as_deref(), Some(&b"ab"[..]));
     eval(&mut s, "print -r -- $n");
-    assert_eq!(output(&s, 1), "2\n");
+    assert_eq!(output(&s, 1), "3\n");
 }
 
 #[test]
@@ -3477,6 +3477,88 @@ mod options;
 
 #[path = "../tests/compctl_differential.rs"]
 mod compctl_differential;
+
+/// `P` counts from the start of $PREDISPLAY, other highlights from the line's.
+#[test]
+fn what_stands_before_the_line_is_shown_and_highlighted() {
+    let mut s = session();
+    let setup = r#"PS1='> '; zle -N a; bindkey '^Y' a
+        a() { PREDISPLAY=$'ab\ncd: ' POSTDISPLAY=' z'
+            region_highlight=("P0 2 bold" "0 1 underline" "P3 5 standout") }"#;
+    eval(&mut s, setup);
+    let mut t = Scripted::default();
+    t.keys(b"one two");
+    t.events.push_back(Input::Timeout);
+    t.keys(b"\x19");
+    t.events.push_back(Input::Timeout);
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    let plain = without_attributes(&t.output);
+    assert!(plain.contains("cd: one two z"), "{output:?}");
+    for part in ["\x1b[1mab", "\x1b[7mcd", "\x1b[4mo\x1b[0mne two z"] {
+        assert!(output.contains(part), "{part:?} in {output:?}");
+    }
+}
+
+/// What the user's widgets draw, in the order that zsh 5.9.3 shows it.
+#[test]
+fn a_prompt_shows_the_keymap_at_once() {
+    let mode = "PS1='${${KEYMAP/vicmd/[N]}/(main|viins)/[I]}> '
+        zle-keymap-select() { zle reset-prompt }; zle -N zle-line-init zle-keymap-select";
+    let right = "RPS1='$MODE'; PS1='> '
+        zle-keymap-select() { MODE=\"<$KEYMAP from $1>\"; zle reset-prompt; zle -R; MODE= }
+        zle-line-init() { MODE='<new>'; zle reset-prompt; zle -R }; zle -N zle-line-init";
+    let message = "PS1='> '; bindkey '^R' history-incremental-search-backward; print -s old line
+        zle-isearch-update() { zle -M \"at $CURSOR\" }; zle -N zle-isearch-update";
+    for (setup, keys, shown) in [
+        // The first prompt is drawn before `zle-line-init` runs.
+        (
+            mode,
+            &["ab", "\x1b", "i", "\x1b"][..],
+            &["> ", "[I]> ", "[N]> ", "[I]> ", "[N]> "][..],
+        ),
+        (
+            right,
+            &["ab", "\x1b", "i", "\x1b"],
+            &[
+                "> ",
+                "<new>",
+                "<vicmd from main>",
+                "<main from vicmd>",
+                "<vicmd from main>",
+            ],
+        ),
+        // A message stands below the text that is looked for.
+        (message, &["\x12"], &["bck-i-search: _", "at 0"]),
+    ] {
+        for direct in [true, false] {
+            let mut s = session();
+            eval(
+                &mut s,
+                &format!("bindkey -v; setopt promptsubst; {setup}; zle -N zle-keymap-select"),
+            );
+            let mut t = Scripted {
+                direct,
+                ..Default::default()
+            };
+            for keys in keys {
+                t.keys(keys.as_bytes());
+                t.events.push_back(Input::Timeout);
+            }
+            s.edit(&mut t).unwrap();
+            let output = without_attributes(&t.output);
+            let mut rest = output.as_str();
+            for text in shown {
+                let at = rest.find(text);
+                rest = &rest[at.unwrap_or_else(|| panic!("{text}: {output:?}"))..];
+                rest = &rest[text.len()..];
+            }
+        }
+    }
+}
+
+#[path = "../tests/editor_hooks_differential.rs"]
+mod editor_hooks_differential;
 
 #[path = "../tests/completion_ends_differential.rs"]
 mod completion_ends_differential;
@@ -3587,14 +3669,12 @@ fn a_paste_at_the_named_command_prompt_stays_in_the_name() {
     let mut t = Scripted::default();
     t.keys(b"a\x1bx\x1b[200~accept-line\recho \x1b]0;b\x07\r\x1b[201~");
     t.events.push_back(Input::Resize);
-    // Enter finds no such widget and the line goes on.
-    t.keys(b"\rb\r");
+    // Enter finds no such widget, and ^G leaves the prompt.
+    t.keys(b"\r\x07b\r");
     s.edit(&mut t).unwrap();
     let shown = String::from_utf8_lossy(&t.output);
     let name = r"accept-line\necho ^[]0;b^G\n";
-    for text in ["execute: ", "No such widget `"] {
-        assert!(shown.contains(&format!("{text}{name}")), "{shown:?}");
-    }
+    assert!(shown.contains(&format!("execute: {name}_")), "{shown:?}");
     assert!(!shown.contains("\x1b]0;b"), "{shown:?}");
     assert_eq!(output(&s, 2), "zsh: command not found: ab\n");
 }

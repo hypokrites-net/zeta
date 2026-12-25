@@ -160,10 +160,8 @@ What a user can meet. Each was tried in this version, except where the line says
 
 - `exec >file` inside a function, a sourced file or `eval` lets go of the old output only when that function, file or
   `eval` ends. Who reads that output through a pipe waits as long. At the top of a script it is let go at once.
-- The line editor does not call the widgets `zle-keymap-select`, `zle-isearch-update`, `zle-isearch-exit` and
-  `zle-history-line-set`.
-- A widget of the line editor reads its standard input from the terminal, where zsh gives it `/dev/null`. One that runs
-  `cat` without a file waits until `^C`.
+- In a widget of the line editor, `BUFFERLINES`, `UNDO_LIMIT_NO`, `WIDGETFUNC`, `WIDGETSTYLE`, `YANK_ACTIVE`,
+  `YANK_START`, `YANK_END` and `killring` are not set.
 - A signal that comes while the trap of another signal runs has its trap run after that one. zsh runs it at once.
 - On Linux `(/bin/kill $$; print x)` ends the subshell too, as it is a part of the shell's process. With the builtin `kill`
   it goes on, as in zsh, but can then no longer `wait` for jobs that it started before.
