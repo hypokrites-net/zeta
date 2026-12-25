@@ -2,14 +2,23 @@
 //!
 //! `$name`, `${name}`, `$name[1]`, `${name[$key]}`, `"${name[@]}"`,
 //! `$+name[key]`, `$#name` and `$1` are most of what scripts expand. Their
-//! value lies in the parameter itself, so it is read from there. Whatever
-//! means more goes the long way: flags, modifiers, operators, ranges,
-//! expressions as subscripts, KSH_ARRAYS, a name the shell, the editor or a
-//! module knows, and a parameter that is unset, a reference, padded, in a
-//! case of its own, or kept in a database.
+//! value lies in the parameter itself, so it is read from there. So is that
+//! of `${name:t}`, `${name:h}`, `${name:r}`, `${name:e}` and `${(qq)name}`,
+//! which prompts and completion functions are full of: one part of a path,
+//! or the value between quotes. Whatever means more goes the long way: other
+//! flags and modifiers, operators, ranges, expressions as subscripts,
+//! KSH_ARRAYS, a name the shell, the editor or a module knows, and a
+//! parameter that is unset, a reference, padded, in a case of its own, or
+//! kept in a database.
 
-use super::{Data, Parameter, Shell, modules, params, zle};
+use super::{Data, Parameter, Shell, expansion, glob, modules, params, zle};
 use std::{cell::RefCell, sync::Arc};
+
+#[cfg(test)]
+thread_local! {
+    /// Parameters that were expanded the long way.
+    pub(crate) static LONG_WAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Whether the shell gives this name no meaning of its own, so that a set
 /// parameter of this name is nothing but its table entry.
@@ -70,6 +79,43 @@ enum Form {
     Exists,
     /// `$#name`
     Length,
+}
+
+/// What is made of a value before the word gets it.
+#[derive(Clone, Copy)]
+enum Change {
+    /// `${name:t}` and `h`, `r`, `e`: a part of a path.
+    Path(u8),
+    /// `${(qq)name}`
+    Quotes,
+}
+
+/// The change, the name and the length of `{name:t}` and the like, or of
+/// `{(qq)name}`, behind a dollar. Only a whole value is changed, and one
+/// modifier with nothing behind it is all that is read here.
+fn changed_form(tail: &str) -> Option<(Change, &str, usize)> {
+    let rest = tail.strip_prefix('{')?;
+    let (quotes, rest) = match rest.strip_prefix("(qq)") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let length = if rest.starts_with(|c: char| c.is_ascii_digit()) {
+        rest.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        name_length(rest)
+    };
+    let (name, rest) = rest.split_at(length);
+    if name.is_empty() {
+        return None;
+    }
+    let length = tail.len() - rest.len();
+    match (quotes, rest.as_bytes()) {
+        (true, [b'}', ..]) => Some((Change::Quotes, name, length + 1)),
+        (false, [b':', m @ (b't' | b'h' | b'r' | b'e'), b'}', ..]) => {
+            Some((Change::Path(*m), name, length + 3))
+        }
+        _ => None,
+    }
 }
 
 /// A `$` form, read up to its end.
@@ -183,6 +229,46 @@ impl Shell<'_> {
         })?;
         let n = if n < 0 { n + len as i64 } else { n - 1 };
         usize::try_from(n).ok().filter(|&n| n < len)
+    }
+
+    /// Put a part of a path, or the value between single quotes, behind
+    /// `into`, if the `$` form at the start of `tail` asks for that of a
+    /// scalar of the script's own or of a positional parameter, and say how
+    /// long the form is. The value is one text, so nothing is done word by
+    /// word. This stands apart from `read_own`, which most words go through.
+    #[inline(never)]
+    pub(super) fn read_changed(
+        &self,
+        tail: &str,
+        quoted: bool,
+        into: &mut Vec<u8>,
+    ) -> Option<usize> {
+        let (change, name, length) = changed_form(tail)?;
+        if self.options.contains_id(opt!("ksharrays"))
+            || !quoted && self.options.contains_id(opt!("shwordsplit"))
+        {
+            return None;
+        }
+        let text = if name.as_bytes()[0].is_ascii_digit() {
+            let place = name.parse::<usize>().ok()?.checked_sub(1)?;
+            self.positional.get(place)?
+        } else {
+            self.own_text(name)?
+        };
+        match change {
+            Change::Path(m) => {
+                let mut value = text.to_vec();
+                #[cfg(windows)]
+                value
+                    .iter_mut()
+                    .filter(|b| **b == b'\\')
+                    .for_each(|b| *b = b'/');
+                glob::path_modifier(&mut value, m, 0, self).ok()?;
+                into.extend(value);
+            }
+            Change::Quotes => into.extend(expansion::single_quoted(text)),
+        }
+        Some(length)
     }
 
     /// Read the `$` form at the start of `tail`, the text behind the dollar,

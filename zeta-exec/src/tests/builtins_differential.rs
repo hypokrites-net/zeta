@@ -23,7 +23,7 @@ f() { print "f $# $1"; return 2 }
 const HISTORY: &str = r#"HISTSIZE=50 SAVEHIST=50; print -s 'echo one two'; print -s 'print a b c'; print -s -- 'ls -l /usr/lib/x.y'; print -s 'echo "q r" z'
 "#;
 
-struct Case {
+pub(super) struct Case {
     source: String,
     unix: bool,
     status: i32,
@@ -31,7 +31,7 @@ struct Case {
     err: String,
 }
 
-fn cases(table: &str) -> Vec<Case> {
+pub(super) fn cases(table: &str) -> Vec<Case> {
     let mut cases: Vec<Case> = Vec::new();
     for line in table.lines() {
         if let Some(source) = line.strip_prefix("### ") {
@@ -98,7 +98,7 @@ fn read_without_an_answer_in_time_has_status_two() {
 }
 
 /// Runs `source` as `zsh -fc` does.
-fn command_string(source: &str, dir: &Path) -> (i32, String, String) {
+pub(super) fn command_string(source: &str, dir: &Path) -> (i32, String, String) {
     command_string_from(source, dir, crate::tests::tempfile().unwrap())
 }
 
@@ -129,7 +129,7 @@ fn command_string_from(source: &str, dir: &Path, input: File) -> (i32, String, S
     (status, read(1), read(2))
 }
 
-fn check(cases: &[Case], run: impl Fn(&str, &Path) -> (i32, String, String)) {
+pub(super) fn check(cases: &[Case], run: impl Fn(&str, &Path) -> (i32, String, String)) {
     let mut wrong = Vec::new();
     for case in cases {
         if case.unix && cfg!(windows) {

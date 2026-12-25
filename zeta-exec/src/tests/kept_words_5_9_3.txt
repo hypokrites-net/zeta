@@ -1,0 +1,224 @@
+# option
+### x='a#b'; y=ab; for i in 1 2 3 4 5 6 7 8 9; do case $x in (a#b) print -n 1;; (*) print -n 0;; esac; case $y in (a#b) print -n 1;; (*) print -n 0;; esac; (( i == 3 )) && setopt extendedglob; (( i == 6 )) && unsetopt extendedglob; done; print
+= 0
+1|101010010101101010
+### x='a#b'; y=ab; for i in 1 2 3 4 5 6 7 8 9; do [[ $x = a#b ]] && print -n 1 || print -n 0; [[ $y = a#b ]] && print -n 1 || print -n 0; (( i == 3 )) && setopt extendedglob; (( i == 6 )) && unsetopt extendedglob; done; print
+= 0
+1|101010010101101010
+### x='^a'; y=b; for i in 1 2 3 4 5 6 7 8 9; do [[ $x = ^a ]] && print -n 1 || print -n 0; [[ $y = ^a ]] && print -n 1 || print -n 0; (( i == 3 )) && setopt extendedglob; (( i == 6 )) && unsetopt extendedglob; done; print
+= 0
+1|101010111111101010
+### for i in 1 2 3 4 5 6 7 8 9; do [[ @a = @(a|b) ]] && print -n 1 || print -n 0; [[ a = @(a|b) ]] && print -n 1 || print -n 0; (( i == 3 )) && setopt kshglob; (( i == 6 )) && unsetopt kshglob; done; print
+= 0
+1|101010010101101010
+### for i in 1 2 3 4 5 6 7 8 9; do case +a in (+(a|b)) print -n 1;; (*) print -n 0;; esac; case aba in (+(a|b)) print -n 1;; (*) print -n 0;; esac; (( i == 3 )) && setopt kshglob; (( i == 6 )) && unsetopt kshglob; done; print
+= 0
+1|101010010101101010
+### for i in 1 2 3 4 5 6 7 8 9; do [[ ab = a(b|c) ]] && print -n 1 || print -n 0; [[ 'a(b|c)' = a(b|c) ]] && print -n 1 || print -n 0; (( i == 3 )) && setopt shglob; (( i == 6 )) && unsetopt shglob; done; print
+= 0
+1|101010000000101010
+### for i in 1 2 3 4 5 6 7 8 9; do [[ abc = a*c ]] && print -n 1 || print -n 0; [[ 'a*c' = a*c ]] && print -n 1 || print -n 0; (( i == 3 )) && disable -p '*'; (( i == 6 )) && enable -p '*'; done; print
+= 0
+1|111111010101111111
+### for i in 1 2 3 4 5 6 7 8 9; do case a.gz in (*.(c|gz)) print -n 1;; (*) print -n 0;; esac; case '*.(c|gz)' in (*.(c|gz)) print -n 1;; (*) print -n 0;; esac; (( i == 3 )) && disable -p '|'; (( i == 6 )) && enable -p '|'; done; print
+= 0
+1|101010000000101010
+### for i in 1 2 3 4 5 6 7 8 9; do case a.gz in (?.(c|gz)) print -n 1;; (*) print -n 0;; esac; case '?.gz' in (?.(c|gz)) print -n 1;; (*) print -n 0;; esac; (( i == 3 )) && disable -p '?'; (( i == 6 )) && enable -p '?'; done; print
+= 0
+1|111111010101111111
+# emulation
+### for e in zsh ksh zsh ksh; do emulate $e; for i in 1 2 3; do [[ a = @(a|b) ]] && print -n 1 || print -n 0; [[ @a = @(a|b) ]] && print -n 1 || print -n 0; case a in (@(a|b)) print -n 1;; (*) print -n 0;; esac; case @a in (@(a|b)) print -n 1;; (*) print -n 0;; esac; done; print -n ' '; done; print
+= 0
+1|010101010101 101010101010 010101010101 101010101010 
+### for e in zsh sh zsh ksh zsh; do emulate $e; for i in 1 2 3; do [[ ab = a(b|c) ]] && print -n 1 || print -n 0; case ab in (a(b|c)) print -n 1;; (*) print -n 0;; esac; [[ a.c = *.(c|h) ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|111111111 000000000 111111111 000000000 111111111 
+### for e in zsh ksh sh csh zsh; do emulate $e; for i in 1 2 3; do [[ abc = a?c ]] && print -n 1 || print -n 0; case abc in (a*|b*) print -n 1;; (*) print -n 0;; esac; [[ ac = a[a-c] ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|111111111 111111111 111111111 111111111 111111111 
+# locale
+### x='café.gz'; for l in C.UTF-8 C C.UTF-8 POSIX; do LC_ALL=$l; for i in 1 2 3; do case $x in (*.(c|gz)) print -n 1;; (*) print -n 0;; esac; case $x in (a*|b*) print -n 1;; (*) print -n 0;; esac; [[ $x = caf*.gz ]] && print -n 1 || print -n 0; [[ $x = *.(tar|zip) ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|101010101010 101010101010 101010101010 101010101010 
+### x='cafe.gz'; for l in C.UTF-8 C C.UTF-8 POSIX; do LC_ALL=$l; for i in 1 2 3; do case $x in (caf?.(c|gz)) print -n 1;; (*) print -n 0;; esac; [[ $x = c[a-c]f?.gz ]] && print -n 1 || print -n 0; [[ $x = (c|d)[[:alpha:]]??.gz ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|111111111 111111111 111111111 111111111 
+### x='café'; for l in C.UTF-8 C C.UTF-8; do LC_CTYPE=$l; for i in 1 2 3; do [[ $x = caf? ]] && print -n 1 || print -n 0; [[ $x = (caf??|b) ]] && print -n 1 || print -n 0; [[ $x = (c|d)af* ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|101101101 101101101 101101101 
+# value
+### for x in a=b a= '=b' ab --x=1 -x; do for i in 1 2 3; do [[ $x = a=* ]] && print -n 1 || print -n 0; [[ $x = *=b ]] && print -n 1 || print -n 0; case $x in (*=*) print -n 1;; (--*=*|-?) print -n 2;; esac; done; print -n ' '; done; print
+= 0
+1|111111111 101101101 011011011 000000 001001001 002002002 
+### for x in a.gz b.c d.txt a.gz .gz '' x.gzz 'a b.c' -x; do case $x in (-*) print -n m;; (*.c|*.h) print -n c;; (*.(tar|gz)) print -n z;; (*) print -n o;; esac; [[ $x = *.(c|gz) ]] && print -n 1 || print -n 0; [[ $x != *.(c|gz) ]] && print -n 1 || print -n 0; done; print
+= 0
+1|z10c10o01z10z10o01o01c10m01
+### x=a.gz; for i in 1 2 3 4 5 6; do case $x in (*.(c|gz)) print -n 1;; (*) print -n 0;; esac; [[ $x = *.(c|gz) ]] && print -n 1 || print -n 0; x=$x.c; (( i % 2 )) || x=q; done; print
+= 0
+1|111100110011
+### for x in ab a.b .ab '' abc ABc 'a b' a/b; do for i in 1 2 3; do case $x in (a?) print -n 1;; (*) print -n 0;; esac; case $x in ((a|.a)[b-c]) print -n 1;; (*) print -n 0;; esac; case $x in (a|ab|abc) print -n 1;; (*) print -n 0;; esac; [[ $x = (*b|a*) ]] && print -n 1 || print -n 0; [[ $x = (|a)(|b)(|c) ]] && print -n 1 || print -n 0; [[ $x == [[:upper:]]* ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|111110111110111110 000100000100000100 010100010100010100 000010000010000010 001110001110001110 000001000001000001 000100000100000100 000100000100000100 
+# parameter
+### x=a.gz; for p in '*.gz' '*.c' 'a.*' '(a|b).gz' '*.gz'; do for i in 1 2 3; do [[ $x = $~p ]] && print -n 1 || print -n 0; case $x in ($~p) print -n 1;; ($x) print -n 0;; esac; [[ $x = $p ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|110110110 000000000 110110110 110110110 110110110 
+### x='$x'; for i in 1 2 3 4 5 6; do [[ '$x' = $x ]] && print -n 1 || print -n 0; case '$x' in ($x) print -n 1;; ($~x) print -n 2;; esac; (( i == 3 )) && x='?x'; done; print
+= 0
+1|111111020202
+### IFS=x; for i in 1 2 3 4 5 6; do [[ x = [[:IFS:]] ]] && print -n 1 || print -n 0; [[ y = [[:IFS:]] ]] && print -n 1 || print -n 0; case y in ([[:IFS:]]|[[:IFSSPACE:]]) print -n 1;; ([[:WORD:]]) print -n 2;; esac; (( i == 3 )) && IFS=y WORDCHARS=; done; print
+= 0
+1|102102102011011011
+### setopt nonomatch; for i in 1 2 3 4 5 6; do [[ /tmp = ~nosuch ]] && print -n y || print -n n; [[ '~nosuch' = ~nosuch ]] && print -n y || print -n n; case '~no' in (~nosuch|~no*) print -n y;; esac; [[ a~b = a~* ]] && print -n y || print -n n; done; print
+= 0
+1|nyyynyyynyyynyyynyyynyyy
+### unsetopt equals; for i in 1 2 3 4 5 6; do [[ /bin/ls = =ls ]] && print -n y || print -n n; [[ '=ls' = =ls ]] && print -n y || print -n n; case '=lx' in (=ls|=l?) print -n y;; esac; case '=lx' in (a|=l?) print -n y;; esac; done; print
+= 0
+1|nyyynyyynyyynyyynyyynyyy
+# trace
+### x=a.gz; for i in 1 2 3; do case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]; done; set -x; case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]
+= 0
+2|+zsh:1> case a.gz (*.(c|gz))
+2|+zsh:1> [[ a.gz = *.(c|gz) ]]
+# limit
+### for n in {1..600}; do for i in 1 2 3; do eval "[[ a$n.c = a$n.(c|h) ]]" || print no $n; eval "case b$n in (b$n|c*) ;; (*) print no $n;; esac"; done; done; print done
+= 0
+1|done
+### w=${(l:200::a:)}; for i in 1 2 3 4; do eval "[[ $w.c = $w.(c|h) ]]" && print -n 1; eval "[[ $w = a*a ]]" && print -n 2; done; print
+= 0
+1|12121212
+# passes
+### x=b/a.gz; repeat 10; do case $x in (-*) print no;; (*.c|*.h) print no;; (*.(tar|gz)) ;; esac; [[ $x = *.(c|gz) ]] || print no; [[ $x != b/*.gz ]] && print no; done; print done
+= 0
+1|done
+### x=b/a.gz; repeat 50; do case $x in (-*) print no;; (*.c|*.h) print no;; (*.(tar|gz)) ;; esac; [[ $x = *.(c|gz) ]] || print no; [[ $x != b/*.gz ]] && print no; done; print done
+= 0
+1|done
+# parts
+### f() { print -rn -- "<${1:t}|${1:h}|${1:r}|${1:e}|${(qq)1}>"; x=$1; print -rn -- "<${x:t}|${x:h}|${x:r}|${x:e}|${(qq)x}>"; set -- a ${x:t} b ${x:e} c; print -r -- " $#" }; for v in '' / a /a a/b a.b/c a/b.c.d .x a. "it's" "'" 'a b/c d' 'é/ü.é' '*' '/usr/share/zsh/functions/_git' 'archive.tar.gz' './x' '..' 'a/..' 'a/.b' 'a.b.' 'a//b' ; do f "$v"; done
+= 0
+1|<|.|||''><|.|||''> 3
+1|<|/|/||'/'><|/|/||'/'> 3
+1|<a|.|a||'a'><a|.|a||'a'> 4
+1|<a|/|/a||'/a'><a|/|/a||'/a'> 4
+1|<b|a|a/b||'a/b'><b|a|a/b||'a/b'> 4
+1|<c|a.b|a.b/c||'a.b/c'><c|a.b|a.b/c||'a.b/c'> 4
+1|<b.c.d|a|a/b.c|d|'a/b.c.d'><b.c.d|a|a/b.c|d|'a/b.c.d'> 5
+1|<.x|.||x|'.x'><.x|.||x|'.x'> 5
+1|<a.|.|a||'a.'><a.|.|a||'a.'> 4
+1|<it's|.|it's||'it'\''s'><it's|.|it's||'it'\''s'> 4
+1|<'|.|'||''\'''><'|.|'||''\'''> 4
+1|<c d|a b|a b/c d||'a b/c d'><c d|a b|a b/c d||'a b/c d'> 4
+1|<ü.é|é|é/ü|é|'é/ü.é'><ü.é|é|é/ü|é|'é/ü.é'> 5
+1|<*|.|*||'*'><*|.|*||'*'> 4
+1|<_git|/usr/share/zsh/functions|/usr/share/zsh/functions/_git||'/usr/share/zsh/functions/_git'><_git|/usr/share/zsh/functions|/usr/share/zsh/functions/_git||'/usr/share/zsh/functions/_git'> 4
+1|<archive.tar.gz|.|archive.tar|gz|'archive.tar.gz'><archive.tar.gz|.|archive.tar|gz|'archive.tar.gz'> 5
+1|<x|.|./x||'./x'><x|.|./x||'./x'> 4
+1|<..|.|.||'..'><..|.|.||'..'> 4
+1|<..|a|a/.||'a/..'><..|a|a/.||'a/..'> 4
+1|<.b|a|a/|b|'a/.b'><.b|a|a/|b|'a/.b'> 5
+1|<a.b.|.|a.b||'a.b.'><a.b.|.|a.b||'a.b.'> 4
+1|<b|a|a//b||'a//b'><b|a|a//b||'a//b'> 4
+### x='a b/c d'; y=${x:t}; z=${(qq)x}; print -r -- "$y|$z|${#y}"; print -rl -- ${x:t} ${(qq)x} "${x:t}" "${(qq)x}"; [[ ${x:t} = 'c d' ]]; print $?; [[ 'c d' = ${x:t} ]]; print $?
+= 0
+1|c d|'a b/c d'|3
+1|c d
+1|'a b/c d'
+1|c d
+1|'a b/c d'
+1|0
+1|0
+### x='a b/c d'; setopt shwordsplit; for i in 1 2; do print -rl -- ${x:t} "${x:t}" ${(qq)x}; unsetopt shwordsplit; done
+= 0
+1|c
+1|d
+1|c d
+1|'a'
+1|'b/c'
+1|'d'
+1|c d
+1|c d
+1|'a b/c d'
+### x=(a/b c/d); print -rl -- ${x:t} ${(qq)x} "${x:t}" "${(qq)x}"; setopt ksharrays; print -rl -- ${x:t} ${(qq)x} "${x:t}" "${(qq)x}"; y=a/b; print -r -- ${y:t} ${(qq)y}
+= 0
+1|b
+1|d
+1|'a/b'
+1|'c/d'
+1|d
+1|'a/b c/d'
+1|b
+1|'a/b'
+1|b
+1|'a/b'
+1|b 'a/b'
+### x='a b/c*'; setopt globsubst nullglob; print -r -- "${x:t}" "${(qq)x}" ${x:t} ${(qq)x} done
+= 0
+1|c* 'a b/c*' done
+### x='a\b'; print -r -- ${(qq)x}; x="a b'c"; print -r -- ${(qq)x} "${(qq)x}"
+= 0
+1|'a\b'
+1|'a b'\''c' 'a b'\''c'
+### unset x; print -r -- "<${x:t}|${(qq)x}>"; setopt nounset; print -r -- "<${x:t}>"; print not here
+= 1
+1|<|''>
+2|zsh:1: x: parameter not set
+### typeset -u x=a/b; typeset -i n=12; typeset -Z5 z=7/8; typeset -x e=a/b.c; local -r r=a/b.c; print -r -- ${x:t} ${(qq)x} ${n:t} ${(qq)n} ${z:t} ${(qq)z} ${e:r} ${(qq)e} ${r:e} ${(qq)r}
+= 0
+1|B 'A/B' 12 '12' 8 '007/8' a/b 'a/b.c' c 'a/b.c'
+### x=a/b.c; print -r -- ${x:t}x ${x:t:r} ${x:h}/${x:t} ${x:t1} ${x:h1} pre${(qq)x}post ${(q)x} ${(qqq)x} ${(qq)x:t} ${x:-t} ${x:+t} ${#x:t}
+= 0
+1|b.cx b a/b.c b.c a pre'a/b.c'post a/b.c "a/b.c" 'b.c' a/b.c t 3
+### x=a/b.c; print -r -- ${x:t }
+= 1
+2|zsh:1: unrecognized modifier
+### x=a/b.c; a=(p/q r/s); print -r -- ${a[1]:t} ${a[2]:h} ${(qq)a[1]} ${a:t} ${(qq)a} ${x[1]:t} $x:t $x:h:t ${x:t}:t "$x:e" ${x:u} ${x:l} ${x:q}
+= 0
+1|q r 'p/q' q s 'p/q' 'r/s' a b.c a b.c:t c A/B.C a/b.c a/b.c
+### typeset -A h=(k a/b.c); print -r -- ${h[k]:t} ${(qq)h[k]} ${h:t} ${(qq)h}
+= 0
+1|b.c 'a/b.c' b.c 'a/b.c'
+### x=a/b.c; f() { local x=l/m.n; print -rn -- "${x:t} ${(qq)x} ${1:t} ${(qq)1} " }; f p/q.r; print -r -- ${x:t} ${(qq)x}
+= 0
+1|m.n 'l/m.n' q.r 'p/q.r' b.c 'a/b.c'
+### x=a/b.c; readonly x; typeset -x x; print -r -- ${x:t} ${(qq)x}; typeset -l lower=A/B.C; print -r -- ${lower:t} ${(qq)lower}; typeset -R6 pad=a/b; print -r -- "${pad:t}" "${(qq)pad}"
+= 0
+1|b.c 'a/b.c'
+1|b.c 'a/b.c'
+1|b '   a/b'
+### x=a/b.c; print -r -- $(( ${#${x:t}} + 1 )) "${x:t}${x:e}" ${x:t}${(qq)x} "pre ${(qq)x} post"; y=${x:h}${x:e}; print -r -- $y
+= 0
+1|4 b.cc b.c'a/b.c' pre 'a/b.c' post
+1|ac
+### x=; print -r -- "<${x:t}>" "<${(qq)x}>" ${x:t} ${(qq)x}; set -- ${x:t} ${x:h} ${(qq)x}; print $#
+= 0
+1|<> <''> ''
+1|2
+### set -- a/b c/d; print -r -- ${1:t} ${2:h} ${(qq)2} ${3:t} "<${3:t}>" ${(qq)3} ${10:t}
+= 0
+1|b c 'c/d' <> ''
+### path=(/a/b /c/d); print -r -- ${path:t} ${(qq)path} ${HOME:t} ${(qq)HOME} ${TERM:r} ${(qq)TERM}
+= 0
+1|b d '/a/b' '/c/d' h '/h' xterm 'xterm'
+### integer t=1; x=abc; print -r -- ${x:t} ${x:$t} ${x:e} ${x:r} ${x:h}
+= 0
+1|abc bc abc .
+### x='é/ü.é'; for l in C.UTF-8 C C.UTF-8; do LC_ALL=$l; for i in 1 2; do print -rn -- "${x:t}|${x:h}|${x:r}|${x:e}|${(qq)x} "; done; done; print
+= 0
+1|ü.é|é|é/ü|é|'é/ü.é' ü.é|é|é/ü|é|'é/ü.é' ü.é|é|é/ü|é|'é/ü.é' ü.é|é|é/ü|é|'é/ü.é' ü.é|é|é/ü|é|'é/ü.é' ü.é|é|é/ü|é|'é/ü.é' 
+### x=a/b.c; y="it's"; for e in zsh ksh sh zsh; do emulate $e; for i in 1 2; do print -rn -- "${x:t}|${x:h}|${x:r}|${x:e}|${(qq)y} "; done; done; print
+= 0
+1|b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' b.c|a|a/b|c|'it'\''s' 
+# parts passes
+### x=b/a.gz; repeat 10; do y=${x:t}; z=${(qq)x}; w=${x:h}${x:r}${x:e}; done; print -r -- $y $z $w
+= 0
+1|a.gz 'b/a.gz' bb/agz
+### x=b/a.gz; repeat 50; do y=${x:t}; z=${(qq)x}; w=${x:h}${x:r}${x:e}; done; print -r -- $y $z $w
+= 0
+1|a.gz 'b/a.gz' bb/agz
+### x=b/a.gz; setopt ksharrays; repeat 10; do y=${x:t}; z=${(qq)x}; w=${x:h}${x:r}${x:e}; done; print -r -- $y $z $w
+= 0
+1|a.gz 'b/a.gz' bb/agz
+### x=b/a.gz; setopt ksharrays; repeat 50; do y=${x:t}; z=${(qq)x}; w=${x:h}${x:r}${x:e}; done; print -r -- $y $z $w
+= 0
+1|a.gz 'b/a.gz' bb/agz

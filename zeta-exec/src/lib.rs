@@ -3627,7 +3627,19 @@ impl<'a> Shell<'a> {
                             break;
                         }
                         self.substitution_status = None;
-                        let pattern = self.word_pattern(pattern, fds)?;
+                        let source = if pattern::plain(pattern.as_bytes()) {
+                            std::borrow::Cow::Borrowed(pattern.as_bytes())
+                        } else {
+                            // Most arms hold no parameter: the pattern of
+                            // such a word is kept from an earlier pass.
+                            if trace.is_none()
+                                && let Some(answer) = self.kept_match(pattern, &subject)
+                            {
+                                matches = answer;
+                                continue;
+                            }
+                            std::borrow::Cow::Owned(self.pattern_argument(pattern, fds)?)
+                        };
                         if let Some(status) = self.substitution_status.take() {
                             self.last = status;
                         }
@@ -3635,9 +3647,9 @@ impl<'a> Shell<'a> {
                             if i > 0 {
                                 line.extend_from_slice(b" | ");
                             }
-                            line.extend_from_slice(&pattern);
+                            line.extend_from_slice(&source);
                         }
-                        matches = self.match_pattern_source(&pattern, &subject, fds)?;
+                        matches = self.match_word(pattern, &source, &subject, fds)?;
                     }
                     if let Some(mut line) = trace {
                         line.push(b')');

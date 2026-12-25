@@ -2195,6 +2195,18 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            // `${name:t}` and the like, and `${(qq)name}`: a part of the
+            // value or the value between quotes, made behind the word.
+            if c == '$'
+                && tail.starts_with('{')
+                && !glob_subst
+                && (quoted || mode != Mode::SplitOperand)
+                && let Some(length) = self.read_changed(tail, quoted, &mut field.bytes)
+            {
+                i += length;
+                field.keep |= quoted;
+                continue;
+            }
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -2955,6 +2967,8 @@ impl Shell<'_> {
         if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
             return self.nofork(expr, quoted, mode, fds);
         }
+        #[cfg(test)]
+        own::LONG_WAYS.set(own::LONG_WAYS.get() + 1);
         let whole = expr;
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
@@ -4751,18 +4765,7 @@ impl Shell<'_> {
                             quote_parameter_run(text, extended, false, "")
                         }
                     }),
-                    Quoting::Single | Quoting::Past => {
-                        let mut single = vec![b'\''];
-                        for &b in field.iter() {
-                            if b == b'\'' {
-                                single.extend(b"'\\''");
-                            } else {
-                                single.push(b);
-                            }
-                        }
-                        single.push(b'\'');
-                        single
-                    }
+                    Quoting::Single | Quoting::Past => single_quoted(field),
                     Quoting::Double => {
                         let mut quoted = vec![b'"'];
                         for &b in field.iter() {
@@ -5394,6 +5397,21 @@ impl Shell<'_> {
         }
         Ok(())
     }
+}
+
+/// A value between single quotes, as `(qq)` writes it.
+pub(super) fn single_quoted(value: &[u8]) -> Vec<u8> {
+    let mut single = Vec::with_capacity(value.len() + 2);
+    single.push(b'\'');
+    for &b in value {
+        if b == b'\'' {
+            single.extend(b"'\\''");
+        } else {
+            single.push(b);
+        }
+    }
+    single.push(b'\'');
+    single
 }
 
 /// Where the text in front of a colon ends, brackets and quotes being skipped.
