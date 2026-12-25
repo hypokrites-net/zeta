@@ -161,8 +161,26 @@ enum Node {
 #[derive(Debug)]
 struct Root {
     node: Node,
-    /// The same pattern as a line, if it is one; found when first matched.
-    line: std::sync::OnceLock<Option<Line>>,
+    /// The same pattern in a form that is walked along the bytes, if it has
+    /// one; found when first matched.
+    quick: std::sync::OnceLock<Quick>,
+}
+
+/// What can answer for a whole input without the sets of states of the tree.
+#[derive(Debug)]
+enum Quick {
+    Line(Line),
+    Walk(Walk),
+    Tree,
+}
+
+impl Quick {
+    fn new(node: &Node) -> Self {
+        match Line::new(node) {
+            Some(line) => Self::Line(line),
+            None => Walk::new(node).map_or(Self::Tree, Self::Walk),
+        }
+    }
 }
 
 impl std::ops::Deref for Root {
@@ -253,6 +271,175 @@ impl Line {
             }
             *from += 1;
             (at, i) = (*after, *from);
+        }
+    }
+}
+
+/// One part of a pattern with groups.
+#[derive(Debug)]
+enum Part {
+    Byte(u8),
+    /// The ASCII characters that are accepted, as bits.
+    Set(u128),
+    Star,
+    /// A group: one of these rows.
+    Choice(Vec<Vec<Part>>),
+}
+
+/// A pattern of characters, classes, stars and groups of alternatives. Each
+/// way through it is tried along the bytes, where the tree would carry the
+/// set of all places at once. Most such patterns have few ways: `*.(c|h)`,
+/// `(-*|+*)`. One with many gives up after a number of steps, and the tree
+/// answers.
+#[derive(Debug)]
+struct Walk {
+    parts: Vec<Part>,
+    /// A part counts characters, so the input has to be ASCII.
+    ascii: bool,
+}
+
+/// What follows a group, while one of its rows is tried.
+struct Rest<'a> {
+    parts: &'a [Part],
+    then: Option<&'a Rest<'a>>,
+}
+
+impl Walk {
+    /// More parts than this are left to the tree: a row inside a row takes
+    /// room on the stack.
+    const PARTS: usize = 256;
+
+    fn new(node: &Node) -> Option<Self> {
+        let mut walk = Self {
+            parts: Vec::new(),
+            ascii: false,
+        };
+        let mut left = Self::PARTS;
+        walk.parts = walk.row(node, &mut left)?;
+        Some(walk)
+    }
+
+    fn row(&mut self, node: &Node, left: &mut usize) -> Option<Vec<Part>> {
+        let nodes = match node {
+            Node::Sequence(nodes) => nodes.as_slice(),
+            node => std::slice::from_ref(node),
+        };
+        let mut parts = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            *left = left.checked_sub(1)?;
+            parts.push(match node {
+                Node::Star => Part::Star,
+                Node::Atom(_, flags) if flags.approximate != 0 => return None,
+                // A dot is itself in every case, and the one character that
+                // may open a hidden name.
+                Node::Atom(Atom::Literal(Scalar('.')), _) => Part::Byte(b'.'),
+                Node::Atom(Atom::Literal(unit), flags) if flags.case == Case::Exact => match unit {
+                    Scalar(c) if c.is_ascii() => Part::Byte(*c as u8),
+                    _ => return None,
+                },
+                Node::Atom(atom, flags) => {
+                    self.ascii = true;
+                    let accepted = |b: &u8| atom.accepts(&[Scalar(char::from(*b))], *flags);
+                    Part::Set((0..128).filter(accepted).fold(0, |set, b| set | 1 << b))
+                }
+                Node::Group(inner, None) => Part::Choice(self.rows(inner, left)?),
+                Node::Alternatives(_) => Part::Choice(self.rows(node, left)?),
+                _ => return None,
+            });
+        }
+        Some(parts)
+    }
+
+    fn rows(&mut self, node: &Node, left: &mut usize) -> Option<Vec<Vec<Part>>> {
+        match node {
+            Node::Alternatives(branches) => branches
+                .iter()
+                .map(|branch| self.row(branch, left))
+                .collect(),
+            node => Some(vec![self.row(node, left)?]),
+        }
+    }
+
+    /// Whether the whole input matches; None when the tree has to say.
+    fn matches(&self, input: &[u8], protect_dot: bool) -> Option<bool> {
+        if self.ascii && !input.is_ascii() {
+            return None;
+        }
+        // Enough for every place of the input under some stars and groups.
+        let mut steps = 16 * input.len() + 512;
+        self.walk(&self.parts, input, 0, None, protect_dot, &mut steps)
+    }
+
+    fn walk(
+        &self,
+        parts: &[Part],
+        input: &[u8],
+        mut at: usize,
+        then: Option<&Rest<'_>>,
+        protect_dot: bool,
+        steps: &mut usize,
+    ) -> Option<bool> {
+        *steps = steps.checked_sub(1)?;
+        for (k, part) in parts.iter().enumerate() {
+            // The dot that opens a hidden name is matched by a dot alone.
+            let guarded = protect_dot && at == 0;
+            match part {
+                Part::Byte(b) => {
+                    if input.get(at) != Some(b) || guarded && *b != b'.' {
+                        return Some(false);
+                    }
+                    at += 1;
+                }
+                Part::Set(set) => {
+                    let accepted = |b: &u8| *b < 128 && set >> b & 1 != 0;
+                    if guarded || !input.get(at).is_some_and(accepted) {
+                        return Some(false);
+                    }
+                    at += 1;
+                }
+                Part::Star => {
+                    if guarded {
+                        return Some(false);
+                    }
+                    let after = &parts[k + 1..];
+                    if after.is_empty() && then.is_none() {
+                        return Some(true);
+                    }
+                    let mut from = at;
+                    loop {
+                        // Only where the next character stands can it go on.
+                        if let Some(Part::Byte(b)) = after.first() {
+                            match input[from..].iter().position(|c| c == b) {
+                                Some(skipped) => from += skipped,
+                                None => return Some(false),
+                            }
+                        }
+                        if self.walk(after, input, from, then, protect_dot, steps)? {
+                            return Some(true);
+                        }
+                        if from == input.len() {
+                            return Some(false);
+                        }
+                        from += 1;
+                    }
+                }
+                Part::Choice(rows) => {
+                    let rest = Rest {
+                        parts: &parts[k + 1..],
+                        then,
+                    };
+                    for row in rows {
+                        if self.walk(row, input, at, Some(&rest), protect_dot, steps)? {
+                            return Some(true);
+                        }
+                    }
+                    return Some(false);
+                }
+            }
+        }
+        match then {
+            Some(rest) => self.walk(rest.parts, input, at, rest.then, protect_dot, steps),
+            None => Some(at == input.len()),
         }
     }
 }
@@ -1345,6 +1532,235 @@ pub(super) fn plain(source: &[u8]) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(b))
 }
 
+/// A word that is its own pattern: nothing in it is expanded or quoted, and
+/// no option gives one of its characters another spelling.
+fn fixed_word(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-*?[]()|^#~<>:@+!,=%".contains(&b))
+}
+
+/// How many words keep their patterns from one pass to the next. Two of them
+/// share a place, so that two words of one loop do not drive each other out.
+pub(crate) const WORD_SLOTS: usize = 256;
+/// The longest word that is kept.
+pub(crate) const WORD_BYTES: usize = 128;
+
+/// The first of the two places of a word.
+fn word_place(hash: u64) -> usize {
+    hash as usize % (WORD_SLOTS / 2) * 2
+}
+
+/// What the pattern of a text depends on beside the text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Reading {
+    extended: bool,
+    flags: Flags,
+    inactive: u16,
+}
+
+enum Word {
+    Empty,
+    /// Matched once. Most words never come again.
+    Seen(u64),
+    Kept {
+        hash: u64,
+        text: Box<str>,
+        reading: Reading,
+        pattern: Pattern,
+    },
+}
+
+struct WordSlot {
+    /// When it was last of use. Of two, the older gives way to a new word.
+    used: std::cell::Cell<u64>,
+    word: Word,
+}
+
+/// The words of `case` arms and of `[[ x = word ]]` that came twice.
+struct Words {
+    slots: Vec<WordSlot>,
+    /// Counts the times that a word was kept or of use.
+    now: std::cell::Cell<u64>,
+}
+
+thread_local! {
+    static WORDS: std::cell::RefCell<Words> = const {
+        std::cell::RefCell::new(Words {
+            slots: Vec::new(),
+            now: std::cell::Cell::new(0),
+        })
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Patterns that were read from their text.
+    pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Words that were made into the text of a pattern.
+    pub(crate) static WORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Words that a kept pattern answered for.
+    pub(crate) static WORDS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many words are kept, the bytes of their texts, and the longest.
+#[cfg(test)]
+pub(crate) fn kept_words() -> (usize, usize, usize) {
+    WORDS.with_borrow(|words| {
+        let texts = words.slots.iter().filter_map(|slot| match &slot.word {
+            Word::Kept { text, .. } => Some(text.len()),
+            _ => None,
+        });
+        (
+            texts.clone().count(),
+            texts.clone().sum(),
+            texts.max().unwrap_or(0),
+        )
+    })
+}
+
+/// Nothing is kept any more: a test starts from here.
+#[cfg(test)]
+pub(crate) fn forget_words() {
+    WORDS.with_borrow_mut(|words| words.slots.clear());
+}
+
+fn word_hash(raw: &str) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write(raw.as_bytes());
+    hasher.write_usize(raw.len());
+    let hash = hasher.finish();
+    hash ^ hash >> 32
+}
+
+impl Shell<'_> {
+    fn reading(&self) -> Reading {
+        Reading {
+            extended: self.options.contains_id(opt!("extendedglob")),
+            flags: Flags {
+                ksh: self.options.contains_id(opt!("kshglob")),
+                posix_identifiers: self.options.contains_id(opt!("posixidentifiers")),
+                ..Default::default()
+            },
+            inactive: self.inactive_patterns(),
+        }
+    }
+
+    /// Whether the input matches the word of a `case` arm or of
+    /// `[[ x = word ]]`, if an earlier pass has kept the pattern of the word
+    /// and a walk along the bytes can tell. The options that give a pattern
+    /// its meaning belong to what is kept; the input does not.
+    pub(super) fn kept_match(&self, raw: &str, input: &[u8]) -> Option<bool> {
+        if raw.len() > WORD_BYTES {
+            return None;
+        }
+        let hash = word_hash(raw);
+        let answer = WORDS.with_borrow(|words| {
+            let place = word_place(hash);
+            let two = words.slots.get(place..place + 2)?;
+            let (slot, answer) = two.iter().find_map(|slot| match &slot.word {
+                Word::Kept {
+                    hash: known,
+                    text,
+                    reading,
+                    pattern,
+                } if *known == hash && **text == *raw && *reading == self.reading() => {
+                    Some((slot, pattern.matches_line(input, false)?))
+                }
+                _ => None,
+            })?;
+            words.now.set(words.now.get() + 1);
+            slot.used.set(words.now.get());
+            Some(answer)
+        });
+        #[cfg(test)]
+        if answer.is_some() {
+            WORDS_KEPT.set(WORDS_KEPT.get() + 1);
+        }
+        answer
+    }
+
+    /// Keep the pattern that was read from a word, for the next pass. Only a
+    /// word that is its own pattern is kept, and only a pattern that needs
+    /// nothing of the shell to match.
+    pub(super) fn keep_word(&self, raw: &str, source: &[u8], pattern: &Pattern) {
+        #[cfg(test)]
+        WORDS_READ.set(WORDS_READ.get() + 1);
+        if raw.len() > WORD_BYTES
+            || raw.as_bytes() != source
+            || !fixed_word(raw)
+            || has_dynamic_class(source)
+            || pattern.flags.whole_match
+            || matches!(pattern.quick(), Quick::Tree)
+        {
+            return;
+        }
+        let hash = word_hash(raw);
+        WORDS.with_borrow_mut(|words| {
+            if words.slots.is_empty() {
+                words.slots.resize_with(WORD_SLOTS, || WordSlot {
+                    used: std::cell::Cell::new(0),
+                    word: Word::Empty,
+                });
+            }
+            let now = words.now.get() + 1;
+            words.now.set(now);
+            let place = word_place(hash);
+            let two = &mut words.slots[place..place + 2];
+            let known = two.iter().position(|slot| match &slot.word {
+                Word::Empty => false,
+                Word::Seen(known) => *known == hash,
+                Word::Kept {
+                    hash: known, text, ..
+                } => *known == hash && **text == *raw,
+            });
+            let reading = self.reading();
+            if let Some(at) = known
+                && matches!(&two[at].word, Word::Kept { reading: kept, .. } if *kept == reading)
+            {
+                // Kept already: the walk could not tell for this input.
+                two[at].used.set(now);
+                return;
+            }
+            let word = match known {
+                // It has come before, under these options or under others.
+                Some(_) => Word::Kept {
+                    hash,
+                    text: raw.into(),
+                    reading,
+                    pattern: pattern.clone(),
+                },
+                None => Word::Seen(hash),
+            };
+            // A new word takes the place that has been of no use for longer:
+            // a free one first, and never that of a word the loop is at.
+            let older = usize::from(two[1].used.get() < two[0].used.get());
+            two[known.unwrap_or(older)] = WordSlot {
+                used: std::cell::Cell::new(now),
+                word,
+            };
+        });
+    }
+
+    /// Whether the input matches the pattern `source` that was read from the
+    /// word `raw`.
+    pub(super) fn match_word(
+        &mut self,
+        raw: &str,
+        source: &[u8],
+        input: &[u8],
+        fds: &Descriptors,
+    ) -> Result<bool> {
+        if plain(source) {
+            return Ok(source == input);
+        }
+        let pattern = self.compile_pattern(source)?;
+        self.keep_word(raw, source, &pattern);
+        self.match_pattern(&pattern, input, fds)
+    }
+}
+
 impl Pattern {
     pub fn compile(source: &[u8], extended: bool, flags: Flags) -> Result<Self> {
         Self::compile_in(source, extended, flags, None)
@@ -1373,6 +1789,8 @@ impl Pattern {
     }
     fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
         key_span!(PatternCompile);
+        #[cfg(test)]
+        PARSES.set(PARSES.get() + 1);
         let mut parser = Parser {
             disabled: shell.map_or(0, Runtime::inactive_patterns),
             shell,
@@ -1392,7 +1810,7 @@ impl Pattern {
         Ok(Self {
             root: std::sync::Arc::new(Root {
                 node: root,
-                line: std::sync::OnceLock::new(),
+                quick: std::sync::OnceLock::new(),
             }),
             size,
             captures: parser.captures.min(9),
@@ -1451,12 +1869,19 @@ impl Pattern {
         if self.flags.whole_match {
             return None;
         }
-        let line = self.root.line.get_or_init(|| Line::new(&self.root.node));
-        let line = line.as_ref()?;
-        if line.ascii && !input.is_ascii() {
-            return None;
+        match self.quick() {
+            Quick::Line(line) => {
+                if line.ascii && !input.is_ascii() {
+                    return None;
+                }
+                Some((!protect_dot || line.dotted) && line.matches(input))
+            }
+            Quick::Walk(walk) => walk.matches(input, protect_dot),
+            Quick::Tree => None,
         }
-        Some((!protect_dot || line.dotted) && line.matches(input))
+    }
+    fn quick(&self) -> &Quick {
+        self.root.quick.get_or_init(|| Quick::new(&self.root.node))
     }
     pub fn matches(&self, input: &[u8]) -> bool {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
@@ -1491,18 +1916,6 @@ impl Shell<'_> {
             },
             Some(self),
         )
-    }
-    /// A pattern as written, expanded.
-    pub(super) fn word_pattern<'t>(
-        &mut self,
-        raw: &'t str,
-        fds: &Descriptors,
-    ) -> Result<std::borrow::Cow<'t, [u8]>> {
-        Ok(if plain(raw.as_bytes()) {
-            raw.as_bytes().into()
-        } else {
-            self.pattern_argument(raw, fds)?.into()
-        })
     }
     pub(super) fn match_pattern_source(
         &mut self,
@@ -1587,21 +2000,124 @@ mod tests {
         Pattern::compile(source.as_bytes(), true, Flags::default()).unwrap()
     }
 
+    /// Every text of up to so many of the signs.
+    fn texts(signs: &[&str], most: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut last = all.clone();
+        for _ in 0..most {
+            last = last
+                .iter()
+                .flat_map(|text| signs.iter().map(move |sign| format!("{text}{sign}")))
+                .collect();
+            all.extend_from_slice(&last);
+        }
+        all
+    }
+
+    /// Every pattern with groups of up to five and six signs, on every input
+    /// of up to four.
+    #[test]
+    fn a_walk_agrees_with_the_tree() {
+        let inputs = texts(&["a", "b", ".", "é"], 4);
+        let mut walks = 0;
+        for source in texts(&["a", "*", ".", "(", "|", ")"], 6)
+            .into_iter()
+            .chain(texts(&["b", "?", "[^a]", "(#i)", "(", "|", ")"], 5))
+        {
+            if !source.contains(['(', '|']) {
+                continue;
+            }
+            for flags in [
+                Flags::default(),
+                Flags {
+                    case: Case::Filesystem,
+                    ..Default::default()
+                },
+            ] {
+                let Ok(pattern) = Pattern::compile(source.as_bytes(), true, flags) else {
+                    continue;
+                };
+                if !matches!(pattern.quick(), Quick::Walk(_)) {
+                    continue;
+                }
+                for input in &inputs {
+                    for dot in [false, true] {
+                        if dot && !input.starts_with('.') {
+                            continue;
+                        }
+                        let Some(walk) = pattern.matches_line(input.as_bytes(), dot) else {
+                            continue;
+                        };
+                        walks += 1;
+                        let tree = pattern
+                            .matched(&chars(input.as_bytes()), 0, End::Full, 0, dot)
+                            .unwrap();
+                        assert_eq!(walk, tree.is_some(), "{source:?} {input:?} {flags:?} {dot}");
+                    }
+                }
+            }
+        }
+        assert!(walks > 100_000, "{walks}");
+    }
+
+    #[test]
+    fn a_walk_takes_only_what_it_can_say() {
+        let walk = |source: &str| matches!(pattern(source).quick(), Quick::Walk(_));
+        for source in [
+            "a|b",
+            "(a)*",
+            "*.(c|gz)",
+            "(-*|+*)",
+            "(*.c|*.h)",
+            "((a|b)|c)d",
+            "[ab](|c)",
+        ] {
+            assert!(walk(source), "{source}");
+        }
+        for source in [
+            "(#b)(a|b)",
+            "(a|b)#",
+            "(a|b)~b",
+            "^(a|b)",
+            "(<1-3>|a)",
+            "(é|a)",
+            "(#a1)(a|b)",
+            "a*b",
+        ] {
+            assert!(!walk(source), "{source}");
+        }
+        // Eight literal words are looked up, not walked.
+        assert!(!walk("a|b|c|d|e|f|g|h"));
+        // A class counts characters, a star and a letter do not.
+        let line = |source: &str, input: &[u8]| pattern(source).matches_line(input, false);
+        assert_eq!(line("*.(c|gz)", "é.gz".as_bytes()), Some(true));
+        assert_eq!(line("?.(c|gz)", "é.gz".as_bytes()), None);
+        assert_eq!(line("?.(c|gz)", b"\xff.gz"), None);
+        assert!(pattern("?.(c|gz)").matches("é.gz".as_bytes()));
+    }
+
+    /// A pattern with many ways through it is left to the tree, which counts
+    /// each place once.
+    #[test]
+    fn a_walk_gives_up_after_its_steps() {
+        let ways = pattern("(*a|*a)(*a|*a)(*a|*a)(*a|*a)(*a|*a)(*a|*a)b");
+        assert!(matches!(ways.quick(), Quick::Walk(_)));
+        let long = [b'a'; 400];
+        assert_eq!(ways.matches_line(&long, false), None);
+        assert!(!ways.matches(&long));
+        assert_eq!(ways.matches_line(b"aaaaaab", false), Some(true));
+        // One way is within the steps however long the input is.
+        let long = [b"/".repeat(4000), b".gz".to_vec()].concat();
+        assert_eq!(pattern("*.(c|gz)").matches_line(&long, false), Some(true));
+        assert_eq!(pattern("(-*|+*)").matches_line(&long, false), Some(false));
+        // A pattern of more parts than a walk holds is the tree's.
+        let wide = format!("({})", "a".repeat(Walk::PARTS));
+        assert!(matches!(pattern(&wide).quick(), Quick::Tree));
+    }
+
     /// Every pattern and input of up to four and five signs.
     #[test]
     fn a_line_agrees_with_the_tree() {
-        fn texts(signs: &[&str], most: usize) -> Vec<String> {
-            let mut all = vec![String::new()];
-            let mut last = all.clone();
-            for _ in 0..most {
-                last = last
-                    .iter()
-                    .flat_map(|text| signs.iter().map(move |sign| format!("{text}{sign}")))
-                    .collect();
-                all.extend_from_slice(&last);
-            }
-            all
-        }
         let inputs = texts(&["a", "B", ".", "é"], 4);
         let mut lines = 0;
         for source in texts(&["a", "b", "*", "?", "[^a]", ".", "é", "(#i)"], 3)
@@ -1640,10 +2156,16 @@ mod tests {
     #[test]
     fn a_line_takes_only_what_it_can_say() {
         let line = |source: &str, input: &[u8]| pattern(source).matches_line(input, false);
-        for source in [
-            "a|b", "(a)*", "(#b)(a)", "(#m)a*", "(#a1)abc", "a#", "<1-3>", "é*",
-        ] {
+        for source in ["(#b)(a)", "(#m)a*", "(#a1)abc", "a#", "<1-3>", "é*"] {
             assert_eq!(line(source, b"a"), None, "{source}");
+        }
+        // A group is no part of a line, but a walk goes through it.
+        for source in ["a|b", "(a)*"] {
+            assert!(
+                matches!(pattern(source).quick(), Quick::Walk(_)),
+                "{source}"
+            );
+            assert_eq!(line(source, b"a"), Some(true), "{source}");
         }
         // A byte that is no character counts as one, two bytes of one do not.
         assert_eq!(line("a*", "aé".as_bytes()), Some(true));

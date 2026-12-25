@@ -2,14 +2,23 @@
 //!
 //! `$name`, `${name}`, `$name[1]`, `${name[$key]}`, `"${name[@]}"`,
 //! `$+name[key]`, `$#name` and `$1` are most of what scripts expand. Their
-//! value lies in the parameter itself, so it is read from there. Whatever
-//! means more goes the long way: flags, modifiers, operators, ranges,
-//! expressions as subscripts, KSH_ARRAYS, a name the shell, the editor or a
-//! module knows, and a parameter that is unset, a reference, padded, in a
-//! case of its own, or kept in a database.
+//! value lies in the parameter itself, so it is read from there. So is that
+//! of `${name:t}`, `${name:h}`, `${name:r}`, `${name:e}` and `${(qq)name}`,
+//! which prompts and completion functions are full of: one part of a path,
+//! or the value between quotes. Whatever means more goes the long way: other
+//! flags and modifiers, operators, ranges, expressions as subscripts,
+//! KSH_ARRAYS, a name the shell, the editor or a module knows, and a
+//! parameter that is unset, a reference, padded, in a case of its own, or
+//! kept in a database.
 
-use super::{Data, Parameter, Shell, modules, params, zle};
+use super::{Data, Parameter, Shell, expansion, glob, modules, params, zle};
 use std::{cell::RefCell, sync::Arc};
+
+#[cfg(test)]
+thread_local! {
+    /// Parameters that were expanded the long way.
+    pub(crate) static LONG_WAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Whether the shell gives this name no meaning of its own, so that a set
 /// parameter of this name is nothing but its table entry.
@@ -72,17 +81,30 @@ enum Form {
     Length,
 }
 
+/// What is made of a value before the word gets it.
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    None,
+    /// `${name:t}` and `h`, `r`, `e`: a part of a path.
+    Path(u8),
+    /// `${(qq)name}`
+    Quotes,
+}
+
 /// A `$` form, read up to its end.
 struct Short<'a> {
     form: Form,
     name: &'a str,
     sub: Option<&'a str>,
+    change: Change,
     len: usize,
 }
 
 /// What a word gets from a parameter.
 pub(super) enum Read<'a> {
     Text(&'a [u8]),
+    /// A text that is not the parameter's own.
+    Made(Vec<u8>),
     Count(usize),
     /// An array of which every element is a word of its own.
     Words(&'a [Vec<u8>]),
@@ -99,6 +121,11 @@ impl<'a> Short<'a> {
     fn parse(tail: &'a str) -> Option<Self> {
         let braced = tail.starts_with('{');
         let mut at = usize::from(braced);
+        let mut change = Change::None;
+        if braced && tail[at..].starts_with("(qq)") {
+            change = Change::Quotes;
+            at += 4;
+        }
         let form = match tail.as_bytes().get(at)? {
             b'+' => Form::Exists,
             b'#' => Form::Length,
@@ -124,15 +151,28 @@ impl<'a> Short<'a> {
         }
         match (braced, tail.as_bytes().get(end)) {
             (true, Some(b'}')) => end += 1,
+            // One modifier that takes a part of a path, and nothing behind it.
+            (true, Some(b':')) if change == Change::None => match tail.as_bytes().get(end + 1..) {
+                Some([m @ (b't' | b'h' | b'r' | b'e'), b'}', ..]) => {
+                    change = Change::Path(*m);
+                    end += 3;
+                }
+                _ => return None,
+            },
             (true, _) => return None,
             // A modifier, or a letter that ASCII lacks.
             (false, Some(b':' | 0x80..)) => return None,
             (false, _) => {}
         }
+        // Only a whole value is changed.
+        if change != Change::None && (form != Form::Value || sub.is_some()) {
+            return None;
+        }
         Some(Self {
             form,
             name,
             sub,
+            change,
             len: end,
         })
     }
@@ -185,6 +225,25 @@ impl Shell<'_> {
         usize::try_from(n).ok().filter(|&n| n < len)
     }
 
+    /// A part of a path, or the value between single quotes. The value is
+    /// one text, so nothing is done word by word.
+    fn changed(&self, text: &[u8], change: Change) -> Option<Vec<u8>> {
+        match change {
+            Change::None => None,
+            Change::Path(m) => {
+                let mut value = text.to_vec();
+                #[cfg(windows)]
+                value
+                    .iter_mut()
+                    .filter(|b| **b == b'\\')
+                    .for_each(|b| *b = b'/');
+                glob::path_modifier(&mut value, m, 0, self).ok()?;
+                Some(value)
+            }
+            Change::Quotes => Some(expansion::single_quoted(text)),
+        }
+    }
+
     /// Read the `$` form at the start of `tail`, the text behind the dollar,
     /// with its length. `separate` says that a word may become several.
     /// None leaves it to the general expansion, which then finds everything
@@ -203,6 +262,15 @@ impl Shell<'_> {
             return None;
         }
         let read = |read| Some((read, short.len));
+        if short.change != Change::None {
+            let text = if short.name.as_bytes()[0].is_ascii_digit() {
+                let place = short.name.parse::<usize>().ok()?.checked_sub(1)?;
+                self.positional.get(place)?
+            } else {
+                self.own_text(short.name)?
+            };
+            return read(Read::Made(self.changed(text, short.change)?));
+        }
         if short.name.as_bytes()[0].is_ascii_digit() {
             let place = short.name.parse::<usize>().ok()?.checked_sub(1)?;
             return read(Read::Text(self.positional.get(place)?));

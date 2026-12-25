@@ -5920,6 +5920,13 @@ impl Shell<'_> {
                     let source = if pattern::plain(right.as_bytes()) {
                         std::borrow::Cow::Borrowed(right.as_bytes())
                     } else {
+                        // A word without a parameter keeps its pattern from
+                        // an earlier pass.
+                        if self.cond_trace.is_none()
+                            && let Some(hit) = self.kept_match(right, &left)
+                        {
+                            return Ok(hit != (*operator == "!="));
+                        }
                         std::borrow::Cow::Owned(self.pattern_argument(right, fds)?)
                     };
                     if self.cond_trace.is_some() {
@@ -5933,6 +5940,7 @@ impl Shell<'_> {
                         error.code = 2;
                         error
                     })?;
+                    self.keep_word(right, &source, &pattern);
                     let hit = self.match_pattern(&pattern, &left, fds)?;
                     Ok(hit != (*operator == "!="))
                 } else {
