@@ -7,7 +7,9 @@ mod limits;
 pub(crate) use limits::validate_limit;
 mod unix_tools;
 #[cfg(test)]
-pub(crate) use permissions::{administrator, fixture_directory, fixture_directory_acl};
+pub(crate) use permissions::{
+    administrator, fixture_directory, fixture_directory_acl, mode_tests::assert_windows_mode,
+};
 pub(crate) use permissions::{
     ancestor_access, changed_by, check_access, check_handle_access, file_access, file_rights,
     handle_access, handle_owned, id_name, identity, identity_name, owned, user_groups,

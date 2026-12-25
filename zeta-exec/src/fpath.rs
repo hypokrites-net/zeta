@@ -515,13 +515,13 @@ fn join(paths: &[PathBuf]) -> OsString {
 
 impl super::Shell<'_> {
     /// Before a prompt: say once that a folder with functions is not used.
-    /// Without the line, only a missing `compinit` would show it. Whoever put
-    /// zsh's functions into `fpath` misses nothing, and may have put the
-    /// refused folder there: its functions are used then.
+    /// Without the line, only a missing `compinit` would show it. It is left
+    /// out when the user put that folder into `fpath`, for its functions are
+    /// used then, or another one that has `compinit`.
     pub(super) fn tell_refused_functions(&self, fds: &super::Descriptors) {
         if let Automatic::Preset(preset) = &self.automatic_fpath
             && let Some(refused) = preset.untold()
-            && !self.names_a_library(preset)
+            && !self.names_a_library(preset, &refused.folder)
             && let Ok(mut out) = super::platform::file(fds, 2)
         {
             let _ = writeln!(
@@ -533,16 +533,25 @@ impl super::Shell<'_> {
         }
     }
 
-    /// Whether `fpath` has a folder with zsh's functions that is not one of
-    /// those the search found.
-    fn names_a_library(&self, preset: &Preset) -> bool {
+    /// Whether `fpath` has the folder `refused`, or one with `compinit` that is
+    /// not one of those the search found.
+    fn names_a_library(&self, preset: &Preset, refused: &Path) -> bool {
         let Some(Data::Scalar(value)) = self.variables.get("FPATH").map(|p| &p.data) else {
             return false;
         };
+        // An empty text would be one empty path, the current folder.
+        if value.is_empty() {
+            return false;
+        }
+        let refused = refused.canonicalize().ok();
         super::word::native(value).is_ok_and(|value| {
-            env::split_paths(value).any(|dir| {
-                !preset.found().dirs.contains(&dir) && self.locate(dir.join(MARK)).is_file()
-            })
+            env::split_paths(value)
+                .filter(|dir| !preset.found().dirs.contains(dir))
+                .map(|dir| self.locate(dir))
+                .any(|dir| {
+                    dir.join("compinit").is_file()
+                        || refused.is_some() && dir.canonicalize().ok() == refused
+                })
         })
     }
 
@@ -1265,15 +1274,20 @@ pub(crate) mod tests {
         make_untrusted(&misc);
         fs::write(misc.join(MARK), []).unwrap();
         fs::write(tmp.path().join("mine"), "x=loaded").unwrap();
-        let other = tmp.path().join("other");
-        fs::create_dir(&other).unwrap();
-        fs::write(other.join(MARK), []).unwrap();
+        for (folder, name) in [("one", MARK), ("other", "compinit")] {
+            let folder = tmp.path().join(folder);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(name), []).unwrap();
+        }
         for (script, told) in [
+            // The current folder is not in an empty `fpath`.
+            ("cd other; autoload $OLDPWD/mine; autoload() { : }", true),
+            ("fpath=(. one $fpath)", true),
             ("fpath=(. $fpath)", true),
             ("fpath+=(.)", true),
             ("fpath=(. zsh-src $fpath)", true),
             ("fpath=(. $PWD/zsh-src/Functions/Misc $fpath)", false),
-            ("fpath=(. zsh-src/Test/../Functions/Misc)", false),
+            ("fpath=(. zsh-src/Completion/../Functions/Misc)", false),
             ("fpath=(. other $fpath)", false),
         ] {
             let err = crate::tests::tempfile().unwrap();

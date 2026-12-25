@@ -214,7 +214,9 @@ pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTermin
     Ok(current_terminal_modes().map(|_| ShellTerminal))
 }
 #[cfg(all(windows, test))]
-pub(crate) use windows::{administrator, fixture_directory, fixture_directory_acl};
+pub(crate) use windows::{
+    administrator, assert_windows_mode, fixture_directory, fixture_directory_acl,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     ancestor_access, changed_by, check_handle_access, handle_access, handle_owned,

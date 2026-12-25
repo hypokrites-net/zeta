@@ -1333,12 +1333,12 @@ pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod mode_tests {
+pub(crate) mod mode_tests {
     use super::*;
     use crate::tests::eval_at;
     use std::fs;
     use tempfile::tempdir;
-    fn assert_windows_mode(path: &std::path::Path, mode: u32) {
+    pub(crate) fn assert_windows_mode(path: &std::path::Path, mode: u32) {
         let file = fs::File::options()
             .access_mode(READ_CONTROL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)

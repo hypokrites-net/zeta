@@ -8919,10 +8919,13 @@ fn files_module_permissions() {
         assert_eq!((s.last, err.as_str()), (0, ""));
         // chmod leaves administrators their rights, as root has them on Linux.
         #[cfg(windows)]
-        assert_eq!(
-            platform::check_access(&file, true).is_ok(),
-            writable || platform::administrator()
-        );
+        {
+            platform::assert_windows_mode(&file, if writable { 0o700 } else { 0o500 });
+            assert_eq!(
+                platform::check_access(&file, true).is_ok(),
+                writable || platform::administrator()
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -11392,6 +11395,7 @@ fn windows_read_and_write_conditions_use_the_acl_and_read_only_attribute() {
          for f in rw ro none; do [[ -r $f ]]; r=$?; [[ -w $f ]]; echo $f $r $?; done",
         p,
     );
+    platform::assert_windows_mode(&p.join("none"), 0);
     let _ = eval_at("zmodload zsh/files; chmod 600 none", p);
     let mut perms = std::fs::metadata(p.join("ro")).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)]
