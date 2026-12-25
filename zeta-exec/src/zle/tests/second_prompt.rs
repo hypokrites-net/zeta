@@ -41,6 +41,33 @@ fn a_construct_goes_back_into_the_editor_as_a_whole() {
 }
 
 #[test]
+fn nothing_is_open_after_a_construct_went_back() {
+    let rc = "PS1='[%_]1> '; precmd() { print -r -- \"<${(%):-%_}>\" }
+              bindkey '^T' push-line-or-edit";
+    let (s, screen) = typed(rc, "if true\rthen print a\x14; fi\r\x04");
+    assert_eq!(output(&s, 1), "<>\n<>\na\n<>\n");
+    assert!(!screen.contains("[if]"), "{screen:?}");
+}
+
+#[test]
+fn a_line_put_aside_comes_back_at_the_next_prompt() {
+    let keys = "if true\rthen print a\x14print b\r; fi\rfc -l 1\r\x04";
+    let (s, _) = typed("bindkey '^T' push-line", keys);
+    assert_eq!(
+        output(&s, 1),
+        "b\na\n    1  if true\\nprint b\\nthen print a; fi\n"
+    );
+    let keys = "print -z 'print one'; print -z 'if true'\r\r\x15then print x; fi\r\x15\x04";
+    assert_eq!(output(&typed("", keys).0, 1), "x\n");
+}
+
+#[test]
+fn rows_of_a_backslash_alone_are_not_in_the_history() {
+    let (s, _) = typed("", "\\\r\rprint x\\\r\rfc -l 1\r\x04");
+    assert_eq!(output(&s, 1), "x\n    1  print x\\\\n\n");
+}
+
+#[test]
 fn an_interrupted_construct_is_in_the_history() {
     let (s, _) = typed("", "if true\rthen\rprint a\x03print $?\rfc -l 1\r\x04");
     assert_eq!(

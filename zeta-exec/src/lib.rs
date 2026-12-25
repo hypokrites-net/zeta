@@ -3867,6 +3867,7 @@ impl<'a> Shell<'a> {
     }
 
     fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
+        let constructs = self.prompt_context.len();
         self.prompt_context.push("math");
         let value = if self.options.contains_id(opt!("xtrace")) {
             self.math_source(expr, fds).and_then(|text| {
@@ -3878,7 +3879,7 @@ impl<'a> Shell<'a> {
         } else {
             self.math_word(expr, fds)
         };
-        self.prompt_context.pop();
+        self.prompt_context.truncate(constructs);
         value.map(|v| i32::from(!v.truth())).map_err(|e| Fault {
             code: 2,
             ends_list: false,

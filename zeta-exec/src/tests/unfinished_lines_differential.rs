@@ -118,10 +118,14 @@ fn counts_choose_among_the_open_constructs() {
         type_line(&mut session, &format!("PS2='{format}' RPS2='{format}'"));
         assert_eq!(type_line(&mut session, rows), expected);
         assert_eq!(session.shell.prompts(true, 80, &session.fds).1, expected[3]);
-        // ^C at that prompt, and nothing is open any more.
-        session.abandon(rows.as_bytes(), |_| Ok(())).unwrap();
-        let after = session.shell.prompts(true, 80, &session.fds).0;
-        assert!(["|||||||", "nnnn"].contains(&after.as_str()), "{after}");
+        // ^C at that prompt, or a widget that puts the rows aside, and nothing
+        // is open any more.
+        for left in [rows, ""] {
+            type_line(&mut session, rows);
+            session.abandon(left.as_bytes(), |_| Ok(())).unwrap();
+            let after = session.shell.prompts(true, 80, &session.fds).0;
+            assert!(["|||||||", "nnnn"].contains(&after.as_str()), "{after}");
+        }
     }
 }
 
@@ -224,6 +228,14 @@ fn a_wrong_row_ends_the_line_with_the_messages_of_zsh() {
         ("[[ ]]\n; a\n", "zsh: parse error near `;'\n"),
         ("while\n)\n", "zsh: parse error near `)'\n"),
         ("a >\n", "zsh: parse error near `\\n'\n"),
+        // The token behind a construct is read where a command can begin.
+        ("a=1 (\n", "zsh: parse error near `('\n"),
+        ("(( 1 )) (\n", "zsh: parse error near `('\n"),
+        ("{ : } b=(\n", "zsh: parse error near `b'\n"),
+        ("[[ a = b c\n]]\n", "zsh: condition expected: a\n"),
+        ("[[ x}\n", "zsh: parse error near `}'\n"),
+        ("( :\nnocorrect\n", "zsh: parse error near `\\n'\n"),
+        ("function f }\n", "zsh: parse error near `}'\n"),
         (
             "print $(\nif)\n",
             "zsh: parse error near `if'\nzsh: parse error in command substitution\n",

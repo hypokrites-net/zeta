@@ -116,7 +116,29 @@ fn read_lines(session: &mut zeta_exec::Interactive) -> io::Result<()> {
             session.keyboard_hack(&mut line);
             buffer.append(&mut line);
         }
-        if count == 0 && buffer.is_empty() {
+        let mut ended = count == 0 && buffer.is_empty();
+        if !ended {
+            if buffer.ends_with(b"\r\n") {
+                buffer.truncate(buffer.len() - 2);
+                buffer.push(b'\n');
+            }
+            match session.submit_with(&buffer, count == 0, |line| {
+                let err = io::stderr().lock();
+                let terminal = if err.is_terminal() {
+                    None
+                } else {
+                    controlling_terminal()
+                };
+                show_expansion(line, terminal, err)
+            })? {
+                zeta_exec::InputResult::Continue => continue,
+                zeta_exec::InputResult::Exit => break,
+                zeta_exec::InputResult::End => ended = true,
+                _ => refusals = 0,
+            }
+            buffer.clear();
+        }
+        if ended {
             if session.refuse_eof(&mut refusals)? {
                 continue;
             }
@@ -125,25 +147,6 @@ fn read_lines(session: &mut zeta_exec::Interactive) -> io::Result<()> {
             }
             break;
         }
-        refusals = 0;
-        if buffer.ends_with(b"\r\n") {
-            buffer.truncate(buffer.len() - 2);
-            buffer.push(b'\n');
-        }
-        match session.submit_with(&buffer, count == 0, |line| {
-            let err = io::stderr().lock();
-            let terminal = if err.is_terminal() {
-                None
-            } else {
-                controlling_terminal()
-            };
-            show_expansion(line, terminal, err)
-        })? {
-            zeta_exec::InputResult::Continue => continue,
-            zeta_exec::InputResult::Exit => break,
-            _ => {}
-        }
-        buffer.clear();
     }
     Ok(())
 }

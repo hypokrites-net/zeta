@@ -24,13 +24,21 @@ struct Frame {
 enum ForHeader {
     None,
     Names,
+    /// A line behind the names, with `in` or the body.
+    Line,
+    /// What follows `in`, up to the end of the line.
     Words,
+    /// What stands in parentheses, on one or more lines.
+    List,
 }
 
 enum CaseStage {
     Subject,
     Header,
     Pattern,
+    /// Behind a pattern that is one word with its own parentheses. The body
+    /// begins here unless there is more of the pattern.
+    Wrapped,
     Body,
 }
 
@@ -44,6 +52,8 @@ enum CaseAction {
 struct Case {
     stage: CaseStage,
     close: &'static str,
+    /// How many braces were open before.
+    braces: usize,
 }
 
 struct Cursor {
@@ -52,13 +62,22 @@ struct Cursor {
     /// start no command.
     array: bool,
     function_names: bool,
+    /// Inside `[[ ]]`. The word that opens it can be disabled.
+    condition: bool,
+    conditions: bool,
+    /// Whether `}` is a reserved word behind arguments too.
+    braces: bool,
+    /// The next brace opens a function without a name.
+    anonymous: bool,
+    /// The open braces: arguments follow those of a function without a name,
+    /// another command can follow the others.
+    open_braces: Vec<bool>,
     taking_target: bool,
     saved_command: bool,
     heredoc_tabs: Option<bool>,
     pending: VecDeque<HereDoc>,
     for_header: ForHeader,
     repeat_count: bool,
-    expect_body: bool,
     case_stack: Vec<Case>,
     rc_quotes: bool,
     encoding: SourceEncoding,
@@ -106,13 +125,17 @@ fn scan(
         command: true,
         array: false,
         function_names: false,
+        condition: false,
+        conditions: options.disabled_words & zeta_lex::keyword_bit("[[") == 0,
+        braces: !options.ignore_braces && !options.ignore_close_braces,
+        anonymous: false,
+        open_braces: Vec::new(),
         taking_target: false,
         saved_command: true,
         heredoc_tabs: None,
         pending: VecDeque::new(),
         for_header: ForHeader::None,
         repeat_count: false,
-        expect_body: false,
         case_stack: Vec::new(),
         rc_quotes: options.rc_quotes,
         encoding,
@@ -570,9 +593,11 @@ impl Cursor {
     fn context(&self) -> Context {
         if self.taking_target && self.heredoc_tabs.is_some() {
             Context::Delimiter
+        } else if !self.taking_target && matches!(self.for_header, ForHeader::Names) {
+            Context::Command
         } else if self.command
             && !self.taking_target
-            && matches!(self.for_header, ForHeader::None)
+            && matches!(self.for_header, ForHeader::None | ForHeader::Line)
             && !self.repeat_count
             && !self.case_hides_command()
         {
@@ -595,7 +620,7 @@ impl Cursor {
         kind == Kind::Word
             && !self.taking_target
             && !self.repeat_count
-            && matches!(self.for_header, ForHeader::None)
+            && matches!(self.for_header, ForHeader::None | ForHeader::Line)
             && !self.case_hides_command()
             && (self.command || alias_more)
     }
@@ -605,6 +630,7 @@ impl Cursor {
         // opens. Resume command alias lookup for its first command.
         if self.function_names {
             if seen.kind == Kind::Word && seen.raw != "{" {
+                self.anonymous = false;
                 return;
             }
             self.function_names = false;
@@ -622,6 +648,20 @@ impl Cursor {
             self.taking_target = false;
             self.command = self.saved_command;
             return;
+        }
+        if self.condition && seen.kind != Kind::Redirection {
+            self.condition = seen.raw != "]]";
+            self.command = !self.condition;
+            return;
+        }
+        if let Some(case) = self.case_stack.last_mut()
+            && matches!(case.stage, CaseStage::Wrapped)
+        {
+            case.stage = if matches!(seen.raw.as_str(), "|" | ")") {
+                CaseStage::Pattern
+            } else {
+                CaseStage::Body
+            };
         }
         match seen.kind {
             Kind::Newline => self.note_newline(),
@@ -645,7 +685,10 @@ impl Cursor {
         if matches!(self.for_header, ForHeader::Words) {
             self.for_header = ForHeader::None;
         }
-        let suppressed = matches!(self.for_header, ForHeader::Names)
+        if matches!(self.for_header, ForHeader::Names) {
+            self.for_header = ForHeader::Line;
+        }
+        let suppressed = matches!(self.for_header, ForHeader::List)
             || self.case_stack.last().is_some_and(|case| {
                 matches!(
                     case.stage,
@@ -681,18 +724,28 @@ impl Cursor {
             }
         }
         if matches!(self.for_header, ForHeader::Names) && raw == "(" {
-            self.for_header = ForHeader::Words;
+            self.for_header = ForHeader::List;
             self.command = false;
             return;
         }
-        if matches!(self.for_header, ForHeader::Words) && matches!(raw, ";" | ")") {
+        if matches!(self.for_header, ForHeader::Line) {
+            self.for_header = ForHeader::None;
+        }
+        if raw == "()" {
+            self.anonymous = self.command;
+        }
+        if matches!(self.for_header, ForHeader::List) && raw != ")" {
+            return;
+        }
+        if matches!(self.for_header, ForHeader::Words | ForHeader::List) && matches!(raw, ";" | ")")
+        {
             self.for_header = ForHeader::None;
             self.command = true;
             return;
         }
         self.command = matches!(
             raw,
-            ";" | "&" | "|" | "||" | "&&" | "|&" | "&!" | "&|" | "(" | "()"
+            ";" | "&" | "|" | "||" | "&&" | "|&" | "&!" | "&|" | "(" | "()" | ")"
         );
     }
 
@@ -701,7 +754,7 @@ impl Cursor {
             CaseStage::Subject => CaseAction::Subject,
             CaseStage::Header => CaseAction::Header,
             CaseStage::Pattern => CaseAction::Pattern(case.close),
-            CaseStage::Body => CaseAction::Body(case.close),
+            CaseStage::Wrapped | CaseStage::Body => CaseAction::Body(case.close),
         });
         match case_action {
             Some(CaseAction::Subject) => {
@@ -724,12 +777,22 @@ impl Cursor {
                 if raw == close {
                     self.case_stack.pop();
                     self.command = true;
+                } else if raw.starts_with('(') && raw.ends_with(')') {
+                    self.case_stack.last_mut().unwrap().stage = CaseStage::Wrapped;
+                    self.command = true;
                 } else {
                     self.command = false;
                 }
                 return;
             }
-            Some(CaseAction::Body(close)) if self.command && raw == close => {
+            Some(CaseAction::Body(close))
+                if raw == close
+                    && if close == "}" && self.braces {
+                        self.case_stack.last().unwrap().braces == self.open_braces.len()
+                    } else {
+                        self.command
+                    } =>
+            {
                 self.case_stack.pop();
                 self.command = true;
                 return;
@@ -738,16 +801,8 @@ impl Cursor {
         }
         if self.repeat_count {
             self.repeat_count = false;
-            self.expect_body = true;
-            self.command = false;
+            self.command = true;
             return;
-        }
-        if self.expect_body {
-            self.expect_body = false;
-            if matches!(raw, "do" | "{" | "end") {
-                self.command = true;
-                return;
-            }
         }
         match self.for_header {
             ForHeader::Names if kind == Kind::Arithmetic => {
@@ -761,6 +816,9 @@ impl Cursor {
                 } else if matches!(raw, "do" | "{" | "end") {
                     self.for_header = ForHeader::None;
                     self.command = true;
+                    if raw == "{" {
+                        self.open_braces.push(false);
+                    }
                     return;
                 }
                 self.command = false;
@@ -770,18 +828,45 @@ impl Cursor {
                 if matches!(raw, "do" | "{" | "end") {
                     self.for_header = ForHeader::None;
                     self.command = true;
+                    if raw == "{" {
+                        self.open_braces.push(false);
+                    }
                 } else {
                     self.command = false;
                 }
                 return;
             }
+            ForHeader::Line => {
+                self.for_header = ForHeader::None;
+                if raw == "in" {
+                    self.for_header = ForHeader::Words;
+                    self.command = false;
+                    return;
+                }
+            }
+            ForHeader::List => return,
             ForHeader::None => {}
+        }
+        if raw == "}" && self.braces {
+            self.command = !self.open_braces.pop().unwrap_or_default();
+            return;
         }
         if !self.command {
             return;
         }
+        let anonymous = std::mem::take(&mut self.anonymous);
+        if raw == "{" {
+            self.open_braces.push(anonymous);
+            return;
+        }
+        if raw == "[[" && self.conditions {
+            self.condition = true;
+            self.command = false;
+            return;
+        }
         if raw == "function" {
             self.function_names = true;
+            self.anonymous = true;
             self.command = false;
             return;
         }
@@ -789,6 +874,7 @@ impl Cursor {
             self.case_stack.push(Case {
                 stage: CaseStage::Subject,
                 close: "esac",
+                braces: self.open_braces.len(),
             });
             self.command = false;
             return;
@@ -803,7 +889,7 @@ impl Cursor {
             self.command = false;
             return;
         }
-        self.command = keeps_command(raw);
+        self.command = kind == Kind::Arithmetic || keeps_command(raw);
     }
 
     fn drain_heredocs(&mut self, frames: &mut Vec<Frame>, output: &mut String) -> Result<()> {
@@ -839,8 +925,6 @@ fn keeps_command(raw: &str) -> bool {
             | "until"
             | "do"
             | "{"
-            | "fi"
-            | "done"
             | "esac"
             | "end"
             | "}"

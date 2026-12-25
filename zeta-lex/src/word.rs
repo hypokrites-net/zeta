@@ -299,7 +299,12 @@ impl Lexer<'_> {
                 '$' => self.dollar(depth, DollarContext::Parameter)?,
                 '(' if close == ')' => self.balanced(')', depth + 1, nest_braces)?,
                 '{' if close == '}' && nest_braces => {
-                    self.balanced('}', depth + 1, nest_braces).within("brace")?
+                    let nested = self.balanced('}', depth + 1, nest_braces);
+                    if self.options.ignore_braces {
+                        nested?
+                    } else {
+                        nested.within("brace")?
+                    }
                 }
                 '[' if close == ']' => self.balanced(']', depth + 1, nest_braces)?,
                 _ => {}

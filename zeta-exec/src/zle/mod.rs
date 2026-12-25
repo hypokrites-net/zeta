@@ -2986,7 +2986,6 @@ impl Interactive {
             memory.stack.append(&mut self.shell.buffer_stack);
             let mut stacked = None;
             if initial.is_empty()
-                && pre.is_empty()
                 && let Some((text, at)) = memory.stack.pop()
             {
                 initial = String::from_utf8_lossy(&text).into_owned();
@@ -3249,7 +3248,7 @@ impl Interactive {
             }
             match submitted? {
                 InputResult::Continue => continue,
-                InputResult::Exit => break,
+                InputResult::End | InputResult::Exit => break,
                 InputResult::Recall(s) => initial = String::from_utf8_lossy(&s).into_owned(),
                 InputResult::Print(s) => {
                     term.write(&s)?;

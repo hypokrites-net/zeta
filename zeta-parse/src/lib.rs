@@ -531,6 +531,9 @@ struct Parser<'a> {
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
     plain_brace: bool,
+    /// How to read the token behind the command that was read last: some of
+    /// them let another command follow at once, as in `if (true) (...)`.
+    behind: Context,
     event_newline: bool,
     documents: Vec<HereDoc>,
     pending: Vec<usize>,
@@ -544,6 +547,7 @@ impl<'a> Parser<'a> {
             last: None,
             in_time: false,
             plain_brace: false,
+            behind: Command,
             event_newline: false,
             documents: vec![],
             pending: vec![],
@@ -570,6 +574,7 @@ impl<'a> Parser<'a> {
         let raw = match near.kind {
             Kind::Newline | Kind::End => "\\n",
             Kind::Arithmetic => &near.raw[2..near.raw.len() - 2],
+            Kind::Array => &near.raw[..near.raw.len() - 2],
             _ => near.raw,
         };
         let offset = if token.kind == Kind::Newline {
@@ -613,15 +618,15 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    /// Read the construct `name` and look at the token behind it. That one can
-    /// ask for more while zsh still names the construct.
+    /// Read the construct `name`, which sets `behind`, and look at the token
+    /// behind it. That one can ask for more while zsh still names the construct.
     fn construct<T>(
         &mut self,
         name: &'static str,
         read: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let value = read(self).within(name)?;
-        self.look_ahead(Argument).within(name)?;
+        self.look_ahead(self.behind).within(name)?;
         Ok(value)
     }
     fn look_ahead(&mut self, context: Context) -> Result<()> {
@@ -758,8 +763,8 @@ impl<'a> Parser<'a> {
                             self.separators()?;
                             return Err(self.command_error()?);
                         }
-                        ["}" | "fi" | "done"] => return Err(self.unexpected(next)),
-                        _ => {}
+                        ["then" | "do", ..] => {}
+                        _ => return Err(self.unexpected(next)),
                     }
                 }
                 self.separators()?;
@@ -847,6 +852,7 @@ impl<'a> Parser<'a> {
     }
     fn short_body(&mut self, plain_brace: bool) -> Result<List<'a>> {
         self.plain_brace = plain_brace;
+        self.behind = Command;
         let result = if self.can_start()? {
             self.sublist().map(|item| item.into_iter().collect())
         } else {
@@ -940,11 +946,13 @@ impl<'a> Parser<'a> {
                 p.pop(Command)?;
                 let list = p.nested(|p| p.list(&[")"]))?;
                 p.expect(Command, ")")?;
+                p.behind = Command;
                 Ok(Form::Subshell(list))
             })?,
             "{" if !plain_brace => {
                 let (body, always) = self.construct("cursh", |p| {
                     let body = p.nested(Self::braces)?;
+                    p.behind = Command;
                     let always = p.eat(Command, "always")?;
                     if always {
                         p.separators()?;
@@ -954,7 +962,11 @@ impl<'a> Parser<'a> {
                 if always {
                     Form::Always {
                         body,
-                        cleanup: self.construct("always", |p| p.nested(Self::braces))?,
+                        cleanup: self.construct("always", |p| {
+                            let cleanup = p.nested(Self::braces)?;
+                            p.behind = Command;
+                            Ok(cleanup)
+                        })?,
                     }
                 } else {
                     Form::Group(body)
@@ -963,6 +975,7 @@ impl<'a> Parser<'a> {
             "time" if !self.in_time => {
                 self.pop(Command)?;
                 self.in_time = true;
+                self.behind = Command;
                 let timed = if self.can_start()? {
                     self.nested(Self::pipeline)?.map(Box::new)
                 } else {
@@ -981,22 +994,24 @@ impl<'a> Parser<'a> {
             }
             _ if t.kind == Kind::Arithmetic => {
                 self.pop(Command)?;
+                self.behind = Command;
                 Form::Arithmetic(&t.raw[2..t.raw.len() - 2])
             }
             _ => self.simple(&mut redirections, plain_brace)?,
         };
+        let behind = self.behind;
         loop {
-            let t = self.peek(Argument)?;
+            let t = self.peek(behind)?;
             if t.kind == Kind::Redirection {
-                redirections.push(self.redirect(Argument)?);
+                redirections.push(self.redirect(behind)?);
             } else if let Form::Function {
                 names, arguments, ..
             } = &mut form
                 && names.is_empty()
                 && t.kind == Kind::Word
-                && !self.closing_brace(self.keyword(t.raw))
+                && !self.closing_brace(t)
             {
-                arguments.push(self.pop(Argument)?.raw);
+                arguments.push(self.pop(behind)?.raw);
             } else {
                 break;
             }
@@ -1019,7 +1034,7 @@ impl<'a> Parser<'a> {
             *documents = first_document..self.documents.len();
         }
         Ok(Some(ast::Command {
-            source: self.lex.source[start..self.lex.pos].trim_end(),
+            source: trim_command(&self.lex.source[start..self.lex.pos]),
             form,
             redirections,
         }))
@@ -1040,7 +1055,7 @@ impl<'a> Parser<'a> {
             Argument
         })?;
         if target.kind != Kind::Word
-            || self.closing_brace(target.raw)
+            || self.closing_brace(target)
             || (operator == "<" && target.raw.starts_with(">("))
             || (matches!(operator, ">" | ">!" | ">|") && target.raw.starts_with("<("))
             || (matches!(operator, "<<" | "<<-") && target.raw.replace("\\\n", "").contains('\n'))
@@ -1074,7 +1089,7 @@ impl<'a> Parser<'a> {
             let t = self.peek(Argument)?;
             if newlines && matches!(t.raw, ";" | "\n") {
                 self.pop(Argument)?;
-            } else if t.kind == Kind::Word && !self.closing_brace(self.keyword(t.raw)) {
+            } else if t.kind == Kind::Word && !self.closing_brace(t) {
                 words.push(self.pop(Argument)?.raw);
             } else {
                 break;
@@ -1095,7 +1110,11 @@ impl<'a> Parser<'a> {
             traced = self.eat(Argument, "-T")?;
             self.eat(Argument, "--")?;
             let mut names = vec![];
-            while self.peek(Argument)?.kind == Kind::Word && self.peek(Argument)?.raw != "{" {
+            loop {
+                let t = self.peek(Argument)?;
+                if t.kind != Kind::Word || t.raw == "{" || self.closing_brace(t) {
+                    break;
+                }
                 names.push(self.pop(Argument)?.raw);
             }
             self.eat(Argument, "()")?;
@@ -1103,7 +1122,9 @@ impl<'a> Parser<'a> {
         };
         self.separators()?;
         let body = if self.peek(Command)?.raw == "{" {
-            self.braces()?
+            let body = self.braces()?;
+            self.behind = Command;
+            body
         } else if parens_form {
             if !self.can_start()? {
                 let mut err = self.command_error()?;
@@ -1131,6 +1152,9 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.command_error()?);
         };
+        if names.is_empty() {
+            self.behind = Argument;
+        }
         let arguments = vec![];
         Ok(Form::Function {
             definition: "",
@@ -1141,8 +1165,11 @@ impl<'a> Parser<'a> {
             arguments,
         })
     }
-    fn closing_brace(&self, s: &str) -> bool {
-        s == "}" && !self.lex.options.ignore_close_braces && !self.lex.options.ignore_braces
+    fn closing_brace(&self, token: Token<'a>) -> bool {
+        token.raw.starts_with('}')
+            && self.keyword(token.syntax()) == "}"
+            && !self.lex.options.ignore_close_braces
+            && !self.lex.options.ignore_braces
     }
     fn alias_at(&self, offset: usize) -> Option<&AliasSpan> {
         let i = self.aliases.partition_point(|span| span.end <= offset);
@@ -1237,8 +1264,9 @@ impl<'a> Parser<'a> {
                     )
                     && !(self.in_time && t.syntax() == "time")
                     && !(plain_brace && t.syntax() == "{"))
-                || self.closing_brace(self.keyword(t.raw))
+                || self.closing_brace(t)
             {
+                self.behind = c;
                 break;
             }
             let descriptor = t.raw.trim_end_matches("\\\n");
@@ -1301,6 +1329,37 @@ impl<'a> Parser<'a> {
             return Err(self.command_error()?);
         }
         Ok(Form::Simple(parts))
+    }
+}
+/// The text of a command without the blanks and continued lines behind it. A
+/// blank that a backslash quotes belongs to the last word.
+fn trim_command(mut text: &str) -> &str {
+    loop {
+        let cut = text.trim_end();
+        let backslashes = cut.bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 0 {
+            return cut;
+        }
+        match text[cut.len()..].chars().next() {
+            Some('\n') => text = &cut[..cut.len() - 1],
+            quoted => return &text[..cut.len() + quoted.map_or(0, char::len_utf8)],
+        }
+    }
+}
+#[test]
+fn a_command_keeps_the_quoted_blank_at_its_end() {
+    for (typed, text) in [
+        ("print a  ", "print a"),
+        ("print a\\ ", "print a\\ "),
+        ("print a\\  ", "print a\\ "),
+        ("print a\\\\ ", "print a\\\\"),
+        ("print a\\\n", "print a"),
+        ("{ print a }\\\n", "{ print a }"),
+        ("{ print a } \\\n \\\n", "{ print a }"),
+    ] {
+        let source = format!("{typed}| read x");
+        let script = parse(&source).unwrap();
+        assert_eq!(script.list[0].first.commands[0].source, text, "{typed:?}");
     }
 }
 fn logic_name(logic: &Logic) -> &'static str {

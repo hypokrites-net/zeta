@@ -873,3 +873,416 @@ a &&&&\n	ok
 <<\n	ok
 <<<\n	ok
 > > a\n	ok
+if (a) b=(\n	<then array>
+if (a) b=(\nc)\n	<then array> ok
+if [[ a = a ]] b=(\n	<then array>
+if (( 1 )) b=(\n	<then array>
+if { true } b=(\n	<then array>
+while (a) b=(\n	<while array>
+until [[ a = a ]] b=(\n	<until array>
+if [[ a = a ]] b=( # it's\nc )\nprint $b\n	<then array> ok ok	setopt interactivecomments
+if (true) b=( # it's\nc )\nprint $b\n	<then array> ok ok	setopt interactivecomments
+if (( 1 )) b=( # it's\nc )\nprint $b\n	<then array> ok ok	setopt interactivecomments
+if { true } b=( # it's\nc )\nprint $b\n	<then array> ok ok	setopt interactivecomments
+if [[ a = a ]] b=( # (it\nc )\nprint $b\n	<then array> ok ok	setopt interactivecomments
+while (false) b=( # it's\nc )\nprint $b\n	<while array> ok ok	setopt interactivecomments
+if [[ a = a ]] (( 1 +\n1 ))\n	<if cond math> ok
+if (true) (( 1 +\n1 ))\n	<if subsh math> ok
+if [[ a = a ]] (print\nprint a)\n	<then subsh> ok
+if (true) (print\nprint a)\n	<then subsh> ok
+if (true) (print a |\ncat)\n	<then subsh pipe> ok
+if [[ a = a ]] (print a # it's\nprint b)\nprint c\n	<then subsh> ok ok	setopt interactivecomments
+if (true) (print a # it's\nprint b)\nprint c\n	<then subsh> ok ok	setopt interactivecomments
+if [[ a = a ]] (print a # (it\nprint b)\nprint c\n	<then subsh> ok ok	setopt interactivecomments
+if [[ a = a ]] (( x = 'a ))\n	ok
+if [[ a = a ]] (( x = ##' ))\n	ok
+if [[ a = a ]] (( x = ##" ))\nprint $x\n	ok ok
+if (true) (( x = ##' ))\nprint $x\n	ok ok
+if [[ a = a ]] a[1 +\n1]=2\n	ok ok
+if [[ a = a ]] print a\n	ok
+if [[ a = a ]] { print a\n}\n	<then> ok
+if [[ a = a ]] {print a\n	<then>
+if [[ a = a ]] while a\n	<then while>
+if [[ a = a ]] f() {\n	<then function>
+if [[ a = a ]] b=(\n1\n2\n)\nprint $b\n	<then array> <then array> <then array> ok ok
+if [[ a = a ]] b=( ( \n	<then array>
+a=1 (\n	ok
+a=1 (b)\n	ok
+a=1 (b\n	ok
+a=1 (b c\n)\n	ok ok
+a= (\n	ok
+a= ()\n	ok
+a= (b c)\n	ok
+a= (b\nc)\n	ok ok
+a=(1) (\n	ok
+>f (\n	<subsh>
+>f (b\n	<subsh>
+b >f (\n	<>
+b >f (c\n	<>
+b 2>&1 (c\n	<>
+2>&1 (c\n	<subsh>
+a=1 >f (c\n	ok
+[[ a = b c\n	<cond>
+[[ a = b fi\n	<cond>
+[[ a == b fi ]]\n	ok
+[[ a == b fi\n]]\n	<cond> ok
+{ print a }\\\n| cat\n	<cursh> ok
+{ print a }\\\n&& print b\n	<cursh> ok
+f() { print a }\\\n\nf\n	<function> ok ok
+{ print a; }\\\n| cat\n	<cursh> ok
+if true; then print a; fi\\\n| cat\n	<then> ok
+f() { a }\\\n; b\n	<function> ok
+if true\n| cat\n	<if> ok
+if true; (\n	<if subsh>
+( a\nnocorrect\n	<subsh> ok
+{ nocorrect\n	ok
+function } {\n	ok
+function f }\n	ok
+{ a=b b <f; x }\n	ok	alias b='$(c'
+a=b b\n	<cmdsubst>	alias b='$(c'
+b\n	<cmdsubst>	alias b='$(c'
+b <f; x }\n	ok	alias b='$(c'
+while (a) { b x; break }\n	ok	alias b='$(c'
+while (a) { b x; break } | if a\n	ok	alias b='$(c'
+(a) | { b x; break }\n	ok	alias b='$(c'
+{ b x)\n}\n	<cursh> ok	alias b='$(c'
+b x)\n	ok	alias b='$(print'
+{ b x) }\n	ok	alias b='$(print'
+(true) && b x)\n	ok	alias b='$(print'
+while (true) { b x); break }\n	ok	alias b='$(print'
+if [[ a = a ]] { b x) }\n	ok	alias b='$(print'
+if [[ a = a ]] { b x\n) }\n	<then cmdsubst> ok	alias b='$(print'
+if (true) { b x\n) }\n	<then cmdsubst> ok	alias b='$(print'
+(a)\n	<subsh heredoc>	alias a='a <<E'
+(a)\nE\n	<subsh heredoc> ok	alias a='a <<E'
+(a\nE\n)\n	<subsh heredoc> <subsh> ok	alias a='a <<E'
+while (a) { b }\n	<while heredoc>	alias a='a <<E'
+while (a) { b } || c\n	<cmdor heredoc>	alias a='a <<E'
+while (a) { b } || c\nx\nE\n	<cmdor heredoc> <cmdor heredoc> ok	alias a='a <<E'
+(a)\nx\nE\n	<subsh heredoc> <subsh heredoc> ok	alias a='cat <<E'
+{ a; }\nx\nE\n	<cursh heredoc> <cursh heredoc> ok	alias a='cat <<E'
+a | cat\nx\nE\n	<pipe heredoc> <pipe heredoc> ok	alias a='cat <<E'
+a &&\nx\nE\nprint b\n	<cmdand heredoc> <cmdand heredoc> <cmdand> ok	alias a='cat <<E'
+for x (1) a\nx\nE\n	<for heredoc> <for heredoc> ok	alias a='cat <<E'
+for x (1 2) { a }\nx\nE\n	<for heredoc> <for heredoc> ok	alias a='cat <<E'
+print $(a\nx\nE\n)\n	<cmdsubst heredoc> <cmdsubst heredoc> <cmdsubst> ok	alias a='cat <<E'
+print "$(a\nx\nE\n)"\n	<dquote cmdsubst heredoc> <dquote cmdsubst heredoc> <dquote cmdsubst> ok	alias a='cat <<E'
+a print b\nx\nE\n	<heredoc> <heredoc> ok	alias a='cat <<E;'
+[[ x = x ]] && a b"\n	ok	alias a='print "'
+[[ x = x ]] && a b\n"\n	<cmdand dquote> ok	alias a='print "'
+time a b\n"\n	<dquote> ok	alias a='print "'
+if a b\n"; then print c; fi\n	<if dquote> ok	alias a='print "'
+for x (1) a b\n"\n	<for dquote> ok	alias a='print "'
+(a b\n")\n	<subsh dquote> ok	alias a='print "'
+{ a b\n" }\n	<cursh dquote> ok	alias a='print "'
+{ a b } always { a c }\n"\n	<cursh dquote> <cursh>	alias a='print "'
+print $(a b\n")\n	<cmdsubst dquote> ok	alias a='print "'
+print $(a b\n')\n	<cmdsubst quote> ok	alias a="print '"
+a b\n	ok	alias a='print \\'
+a\nb\n	ok ok	alias a='print \\'
+{ a }\n}\n	ok ok	alias a='print \\'
+(a)\n)\n	ok ok	alias a='print \\'
+a;b\n	ok	alias a='print \\'
+if a\nthen a\nfi\n	<if> <then> ok	alias a='print \\'
+x (1) print $y\n	ok	alias x='for y'
+x 1 2\ndo print $y; done\n	<for> ok	alias x='for y in'
+x (i=0;i<1;i++)) print $i\n	ok	alias x='for ('
+x 1 ))\n	ok	alias x='(('
+x 1 +\n 1 ))\n	<math> ok	alias x='(('
+x 1 ) )\n	ok	alias x='(('
+x 1\n	<math>	alias x='(('
+(x 1 ))\n	ok	alias x='('
+x(1))\n	ok	alias x='('
+x a ]]\n	ok	alias x='[['
+x a &&\nb ]]\n	<cond> ok	alias x='[['
+x a &&\nb ) ]]\n	<cond> ok	alias x='[[ ('
+x a in\na) print b;; esac\n	<case> ok	alias x='case'
+x\na) print b;; esac\n	<case> ok	alias x='case a in'
+x print b;; esac\n	ok	alias x='case a in a)'
+x print b\nesac\n	<case> ok	alias x='case a in a)'
+x f\n{ print a }; f\n	<function> ok	alias x='function'
+x\n{ print a }; f\n	<function> ok	alias x='f()'
+x print a\n}; f\n	<function> ok	alias x='f() {'
+x print a\n}\n	<cursh> ok	alias x='{'
+{ x\n	ok	alias x='print a }'
+x 1\n2 ); print $a\n	<array> ok	alias x='a=('
+x 2\n3 ); print $a\n	<array> ok	alias x='a=(1'
+() { x 2\n3 ); print $a }\n	<function array> ok	alias x='local a=('
+x b}\n	ok	alias x='print ${a:-'
+x b\nc}\n	<braceparam> ok	alias x='print ${a:-'
+x 1 +\n1))\n	<mathsubst> ok	alias x='print $(('
+x 1 +\n1]\n	<mathsubst> ok	alias x='print $['
+x print a`\n	ok	alias x='print `'
+x print a\n`\n	<bquote> ok	alias x='print `'
+x print a) >f\n	ok	alias x='print <('
+x print a\n) >f\n	<cmdsubst> ok	alias x='print =('
+print a G\n	ok	alias -g G='| cat'
+print a G\nb\nE\n	<pipe heredoc> <pipe heredoc> ok	alias -g G='| cat <<E'
+print a G cat\n}\n	<pipe cursh> ok	alias -g G='| {'
+true G print a\n)\n	<cmdand subsh> ok	alias -g G='&& ('
+print a G\n	ok	alias -g G=' # x'
+print a G print b\n`\n	<bquote> ok	alias -g G='`'
+print a G print b G\n	<bquote>	alias -g G='`'
+{ print a G\n	ok	alias -g G='}'
+(print a G\n	ok	alias -g G=')'
+print $(print a G\n	ok	alias -g G=')'
+print "$(print a G\n	<dquote>	alias -g G=')'
+print "$(print a G\n	ok	alias -g G=')"'
+if true; then print a; G\n	ok	alias -g G='fi'
+cat <<G\nG\nE\n	<heredoc> <heredoc> ok	alias -g G='E'
+true G print a\n	ok	alias -g G='&&\n'
+if true G then print a; fi\n	ok	alias -g G='\n'
+e\n	ok	alias e=''
+e if true\nthen print a; fi\n	<if> ok	alias e=''
+if e true\nthen e print a; fi\n	<if> ok	alias e=' '
+if t then\nprint a; fi\n	<then> ok	alias t='true;'
+if t then\nprint a; fi\n	<if> ok	alias t='true\n'
+{ a } (\n	ok
+(a) (\n	ok
+[[ a ]] (\n	ok
+(( 1 )) (\n	ok
+if a; then b; fi (\n	<elif>
+if (a) (\n	<then subsh>
+if [[ a ]] (\n	<then subsh>
+while a; do b; done (\n	<while>
+for x (1) (\n	<for subsh>
+f() { a } (\n	ok
+() { a } (\n	<function>
+() { a } (b\n	<function>
+() { a } b (\n	<>
+case a in esac (\n	ok
+repeat 1 { a } (\n	<repeat>
+a=1 ((\n	<math>
+a=1 {\n	ok
+a=1 if\n	ok
+a=1 [[ b\n	ok
+a=1 while\n	ok
+>f {\n	<cursh>
+>f ((\n	<math>
+>f a (\n	<>
+a=1 b (\n	<>
+a=1 'b\n	<quote>
+a=(1) 'b\n	<quote>
+a=1; (\n	<subsh>
+a=1 && (\n	<cmdand subsh>
+a=1 | (\n	<pipe subsh>
+a=1 $(\n	<cmdsubst>
+a=1 <(\n	<cmdsubst>
+a=1 =(\n	<cmdsubst>
+a=1 *(\n	<>
+a=1 a(\n	<>
+a=1 ()\n	ok
+a=1 () {\n	ok
+a=1 f() {\n	ok
+a=1 function f {\n	ok
+<f (\n	<subsh>
+<f f() {\n	<function>
+<f () {\n	<function>
+2>&1 () {\n	<function>
+2>&1 [[ a\n	<cond>
+2>&1 (( 1\n	<math>
+nocorrect (\n	ok
+nocorrect a=1 (\n	ok
+noglob (\n	<>
+noglob a (\n	<>
+command (\n	<>
+exec (\n	<>
+- (\n	<>
+time (\n	<subsh>
+time a=1 (\n	ok
+! (\n	<subsh>
+coproc (\n	<subsh>
+coproc a=1 (\n	ok
+typeset a (\n	<>
+typeset a=1 (\n	<>
+local (\n	<>
+typeset (\n	<>
+export a=1 (b\n	<>
+{ a }(\n	<cursh>
+(a)(\n	ok
+(a)b\n	ok
+{a}(\n	<cursh>
+{fd}>f (\n	ok
+{fd}>f a (\n	ok
+a=b=(\n	<>
+a=b(\n	<>
+a=b(c)(\n	<>
+a[1]=2 (\n	ok
+a+=2 (\n	ok
+if a=1 (\n	<then subsh>
+{ a=1 (\n	ok
+( a=1 (\n	ok
+( a=1 (b) )\n	ok
+$(a=1 (\n	ok
+print $(a=1 (\n	ok
+print $(a=1 (b)\n	ok
+a=1 (b) c\n	ok
+a=1 (b|c)\n	ok
+a=1 (b\nc) d\n	ok ok
+\\\n\nfc -l 1\n	<> ok ok	HISTSIZE=9
+\\\n   \nfc -l 1\n	<> ok ok	HISTSIZE=9
+a=1 (\nprint x\n)\nfc -l 1\n	ok ok ok ok	HISTSIZE=9
+if [[ a = a ]] (print a # (it\nprint b)\nfc -l 1\n	<then subsh> ok ok	HISTSIZE=9; setopt interactivecomments
+if [[ a = a ]] a=(1\n2)\nfc -l 1\n	<then array> ok ok	HISTSIZE=9
+: # (\nprint x\n	ok ok	setopt interactivecomments; set -o interactive
+(( 1 )) # (\nprint x\n	ok ok	setopt interactivecomments
+if (( 1 )) print a # (\nprint x\n	ok ok	setopt interactivecomments
+while (( 0 )) (print a # (\n)\nprint x\n	<while subsh> ok ok	setopt interactivecomments
+if (( 1 )) a=(1 # (\n2)\nprint x\n	<then array> ok ok	setopt interactivecomments
+for x (1) (print a # (\n)\nprint x\n	<for subsh> ok ok	setopt interactivecomments
+for x (1) a=(1 # (\n)\nprint x\n	<for array> ok ok	setopt interactivecomments
+repeat 1 (print a # (\n)\nprint x\n	<repeat subsh> ok ok	setopt interactivecomments
+f() (print a # (\n)\nprint x\n	<function subsh> ok ok	setopt interactivecomments
+function f (print a # (\n)\nprint x\n	<function> <function> <function>	setopt interactivecomments
+>f (print a # (\n)\nprint x\n	<subsh> ok ok	setopt interactivecomments
+! (print a # (\n)\nprint x\n	<subsh> ok ok	setopt interactivecomments
+time (print a # (\n) 2>f\n	<subsh> ok	setopt interactivecomments
+if { true } (print a # (\n)\nprint x\n	<then subsh> ok ok	setopt interactivecomments
+if ! [[ a = b ]] (print a # (\n)\nprint x\n	<then subsh> ok ok	setopt interactivecomments
+if true && [[ a = a ]] { print a # (\n}\nprint x\n	<then> ok ok	setopt interactivecomments
+coproc\n	ok
+coproc\na\n	ok ok
+time time\n	ok
+time !\n	ok
+! time\n	ok
+! !\n	ok
+! ! a\n	ok
+time\na\n	ok ok
+echo $(cat <<E)\nx\nE\n	ok ok ok
+echo $(cat <<E)\n	ok
+echo $(cat <<E )\nE\n	ok ok
+echo "$(cat <<E)"\n	ok
+echo `cat <<E`\n	ok
+echo `cat <<E\nx\nE\n`\n	<bquote> <bquote> <bquote> ok
+cat <<E `a\nb`\nE\n	<bquote> <heredoc> ok
+cat <<E $(a\nb)\nE\n	<cmdsubst> <heredoc> ok
+cat <<E "\nE\n"\nE\n	<dquote> <dquote> <heredoc> ok
+cat <<E <(a\nb)\nE\n	<cmdsubst> <heredoc> ok
+cat <<$(a)\n$(a)\n	<heredoc> ok
+cat <<E\nab\\\nE\nE\n	<heredoc> <heredoc> <heredoc> ok
+cat <<-E\n\tE\n	<heredocd> ok
+cat <<-E\n\t\tE\n	<heredocd> ok
+cat <<-"\tE"\n\tE\n	<heredocd> ok
+cat <<''\n\n	<heredoc> ok
+cat <<""\na\n\n	<heredoc> <heredoc> ok
+cat <<E\n`\nE\n	<heredoc> <heredoc> ok
+cat <<E\n${\nE\n	<heredoc> <heredoc> ok
+cat <<E\n$((\nE\n	<heredoc> <heredoc> ok
+cat <<E\n$((1\nE\n	<heredoc> <heredoc> ok
+cat <<E\n"\nE\n	<heredoc> <heredoc> ok
+cat <<$'E'\nE\n	<heredoc> ok
+cat <<E\\\nF\nEF\n	<> <heredoc> ok
+cat <<E\\F\nEF\n	<heredoc> ok
+[[ a =~ (\n	<cond>
+[[ a =~ (b) ]]\n	ok
+[[ a =~ b\\\nc ]]\n	<cond> ok
+[[ a =~ ^( ]]\n	<cond>
+[[ a == (b|c\n	<cond>
+[[ a == b# ]]\n	ok
+[[ a == <-> ]]\n	ok
+[[ a == <1- ]]\n	ok
+[[ a = b\n]]\n	<cond> ok
+[[ a\n= b ]]\n	<cond> ok
+[[ a =\nb ]]\n	<cond> ok
+[[ ! ]]\n	<cond>
+[[ ( ) ]]\n	ok
+[[ ( a ) \n	<cond>
+[[ a -a\n	<cond>
+[[ a || b\n	<cond>
+[[ a = b ]] ]]\n	ok
+[[ -f\na ]]\n	<cond> ok
+[[ a = [ ]]\n	ok
+[[ a = \n]]\n	<cond> ok
+[[ ${a ]]\n	<cond braceparam>
+print *(.\n	<>
+print *(e:'\n	<quote>
+print *(e:'a':)\n	ok
+print *(#q\n	<>
+print *([\n	<>
+print <1-5\n	ok
+print <-\n	ok
+print <1-\n	ok
+print >&\n	ok
+print <&\n	ok
+print &>\n	ok
+print >|\n	ok
+print <>\n	ok
+print >!\n	ok
+print 2>\n	ok
+print {a\n	ok
+print {a,b\n	ok
+print {a,\\\nb}\n	<> ok
+print ${(q\n	<braceparam>
+print ${(j.}.)a}\n	ok
+print ${(j.\n.)a}\n	<braceparam> ok
+print ${(j.'.)a}\n	<braceparam quote>
+print ${a:-(\n	<braceparam>
+print ${a:-)}\n	ok
+print ${#\n	<braceparam>
+print ${#}\n	ok
+print ${a#\\}\n	<braceparam>
+print ${a#"\n	<braceparam dquote>
+print "${a#'}"\n	ok
+print "${a#\\}"\n	<dquote braceparam dquote>
+print ${a:-\n}\n	<braceparam> ok
+print ${:-$(\n	<braceparam cmdsubst>
+print $[\n	<mathsubst>
+print $[a\n	<mathsubst>
+print $[a]\n	ok
+print $[(a]\n	ok
+print $[a[1]\n	<mathsubst>
+print $((a[1))\n	ok
+print $((a]))\n	ok
+print $(( ( ))\n	<cmdsubst>
+print $(((a))\n	<cmdsubst>
+print $(( a ) )\n	ok
+print $(( a )\n	<cmdsubst>
+print "$(( a ) )"\n	ok
+print "$(( a )"\n	<dquote cmdsubst subsh dquote>
+print $'\\\n	<quote>
+print $'a\\'\n	<quote>
+print $'a\\'b'\n	ok
+print $"\n	<dquote>
+print $\n	ok
+print "$"\n	ok
+print "$\n	<dquote>
+print \\\n\n	<> ok
+print '\\\n	<quote>
+a=b\\\n	<>
+a=\\\n	<>
+a=<(\n	<cmdsubst>
+a==(\n	<cmdsubst>
+a=(b\\\n	<array>
+a=(b # c\n	<array>
+a=(b;c\n	<array>
+a=(b|c\n	ok
+a=(b&c\n	ok
+a=(b (\n	<array>
+a=(>\n	ok
+a=(<(\n	<array cmdsubst>
+a=()\n	ok
+a=( )\n	ok
+a=([1]=b\n	<array>
+a+=(\n	<array>
+a[1]=(\n	<array>
+a[1,2]=(b c\n	<array>
+a[(r)b]=(\n	<array>
+a[b c]=d\n	ok
+a[b\n	ok
+typeset a=(\n	<array>
+typeset -a a=(b) c=(\n	<array>
+typeset a\\\n	<>
+export a=\\\n	<>
+local a=$(\n	<cmdsubst>
+readonly a=( b )\n	ok
+integer a=(\n	<array>
+float a='\n	<quote>
+declare a=(b\nc)\n	<array> ok
+noglob a=(b\n	<>
+command a=(b\n	<>
+builtin typeset a=(b\n	<>
+- a |\n	<pipe>
+exec a |\n	<pipe>
+exec {fd}<\n	ok
+exec {fd}<<E\n	<heredoc>
+{ a } {fd}<\n	ok

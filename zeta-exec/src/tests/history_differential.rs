@@ -32,7 +32,7 @@ fn check(
             InputResult::Continue => continue,
             InputResult::Complete => (),
             InputResult::Print(_) | InputResult::Recall(_) => (),
-            InputResult::Exit => break,
+            InputResult::End | InputResult::Exit => break,
         }
         pending.clear();
     }

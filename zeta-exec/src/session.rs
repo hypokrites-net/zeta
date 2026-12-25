@@ -15,6 +15,8 @@ pub enum InputResult {
     Continue,
     Recall(Vec<u8>),
     Print(Vec<u8>),
+    /// The input ended before a command. IGNORE_EOF and jobs can refuse it.
+    End,
     Exit,
 }
 pub struct Interactive {
@@ -27,11 +29,20 @@ static EMPTY: Script<'static> = Script {
     documents: Vec::new(),
 };
 
+/// Whether a backslash alone joins the rows, without a word on them.
+fn without_words(source: &str) -> bool {
+    source.replace("\\\n", "").trim_ascii().is_empty()
+}
+
 /// The history keeps a line without a command if one whole word of it was read
 /// and the start of another, which can be the newline. `end` is where the
 /// reading stopped.
 fn idle_line(typed: &[u8], end: usize) -> Option<Origin> {
-    let words = zeta_parse::history_tokens(&zeta_parse::decode_source(typed), false).words;
+    let source = zeta_parse::decode_source(typed);
+    if without_words(&source) {
+        return None;
+    }
+    let words = zeta_parse::history_tokens(&source, false).words;
     let first = words.first()?.end;
     (first <= end && first < typed.len()).then_some(Origin::Idle)
 }
@@ -1433,12 +1444,14 @@ impl Interactive {
                 return Ok(sh.fail_line(&self.fds));
             }
         };
-        let origin = if script.list.is_empty() {
-            Origin::Idle
+        let origin = if !script.list.is_empty() {
+            Some(Origin::Typed)
+        } else if without_words(&zeta_parse::decode_source(&read)) {
+            None
         } else {
-            Origin::Typed
+            Some(Origin::Idle)
         };
-        let runs = sh.keep_input(&line, newline, Some(origin), &mut self.fds, &mut display)?;
+        let runs = sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
         if sh.jump.is_some_and(Jump::exits) {
             return Ok(InputResult::Exit);
         }
@@ -1451,9 +1464,11 @@ impl Interactive {
         }
         if !runs || script.list.is_empty() {
             let result = sh.pass_line(&self.fds);
-            // The input ended before a command.
-            let over = eof && script.list.is_empty();
-            return Ok(if over { InputResult::Exit } else { result });
+            let ended = eof && script.list.is_empty();
+            return Ok(match result {
+                InputResult::Complete if ended => InputResult::End,
+                result => result,
+            });
         }
         if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
         {
@@ -1501,11 +1516,11 @@ impl Interactive {
         read: &[u8],
         mut display: impl FnMut(Progress<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
+        let sh = &mut self.shell;
+        sh.prompt_context.clear();
         if read.trim_ascii().is_empty() {
             return Ok(());
         }
-        let sh = &mut self.shell;
-        sh.prompt_context.clear();
         let line = read.strip_suffix(b"\n").unwrap_or(read);
         let cwd = sh.cwd.clone();
         let expansion = if sh.options.contains_id(opt!("banghist")) {

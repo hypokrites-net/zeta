@@ -85,3 +85,12 @@ fn prompts_are_on_the_standard_error() {
         assert_eq!(session(rc, input), expected, "{input}");
     }
 }
+
+#[test]
+fn ignore_eof_counts_behind_a_backslash_too() {
+    let refused = "zsh: use 'exit' to exit.\n1:".repeat(9);
+    assert_eq!(
+        session("setopt ignoreeof", "print a\n\\\n"),
+        (0, "a\n".to_owned(), format!("1:1:<>{refused}"))
+    );
+}

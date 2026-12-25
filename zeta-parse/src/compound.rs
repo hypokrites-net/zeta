@@ -2,6 +2,13 @@
 use super::*;
 use std::borrow::Cow;
 
+/// What ends a condition besides `then` and `do`. Its short body is empty.
+macro_rules! condition {
+    ($($word:literal),+) => {
+        &[$($word,)+ "&&", "||", "|", "|&", ";;", ";&", ";|"]
+    };
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn if_command(&mut self) -> Result<Form<'a>> {
         let mut open = "if";
@@ -14,7 +21,7 @@ impl<'a> Parser<'a> {
         let mut otherwise = None;
         self.expect(Command, "if")?;
         loop {
-            let condition = self.list(&["then"])?;
+            let condition = self.list(condition!("then"))?;
             let plain_brace = self
                 .last
                 .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
@@ -26,7 +33,9 @@ impl<'a> Parser<'a> {
                     "elif", "else", "fi", ";;", ";&", ";|", "&&", "||", "|", "|&",
                 ])?
             } else if braced {
-                self.braces()?
+                let body = self.braces()?;
+                self.behind = Command;
+                body
             } else if self.lex.options.short_loops {
                 if self.peek(Command)?.kind == Kind::End {
                     return Err(self.command_error()?);
@@ -53,8 +62,10 @@ impl<'a> Parser<'a> {
                     self.expect(Command, "fi")?;
                     body
                 });
+                self.behind = Argument;
             } else if self.eat(Command, "fi")? {
                 *open = "elif";
+                self.behind = Argument;
             } else {
                 let next = self.peek(Command)?;
                 // A separator can end a braced branch. Otherwise the
@@ -72,7 +83,7 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        self.look_ahead(Argument)?;
+        self.look_ahead(self.behind)?;
         Ok(Form::If {
             branches,
             otherwise,
@@ -88,12 +99,16 @@ impl<'a> Parser<'a> {
         if self.eat(Command, "do")? {
             let body = self.list(&["done"])?;
             self.expect(Command, "done")?;
+            self.behind = Argument;
             Ok(body)
         } else if !plain_brace && self.peek(Command)?.raw == "{" {
-            self.braces()
+            let body = self.braces()?;
+            self.behind = Argument;
+            Ok(body)
         } else if foreach || self.lex.options.csh_junkie_loops {
             let body = self.list(&["end"])?;
             self.expect(Command, "end")?;
+            self.behind = Argument;
             Ok(body)
         } else if self.lex.options.short_loops || short_repeat {
             self.short_body(plain_brace)
@@ -104,9 +119,9 @@ impl<'a> Parser<'a> {
     pub(super) fn while_loop(&mut self) -> Result<Form<'a>> {
         let until = self.pop(Command)?.syntax() == "until";
         let stops: &[&str] = if self.lex.options.csh_junkie_loops {
-            &["do", "end"]
+            condition!("do", "end")
         } else {
-            &["do"]
+            condition!("do")
         };
         let condition = self.list(stops)?;
         let plain_brace = self
@@ -253,6 +268,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.behind = Command;
         Ok(Form::Case { subject, arms })
     }
 
