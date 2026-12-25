@@ -62,7 +62,8 @@ The first loads each plugin in a fresh shell, the second starts shells with a `.
 ## Measuring
 
 `cargo run --release --locked -p xtask -- bench` measures operators of the language, `bench --plugins` the start with
-plugins, and `keybench` how fast the line editor answers a key.
+plugins, and `keybench` how fast the line editor answers a key. Nothing else should run meanwhile: `keybench` ends with an
+error when it cannot tell the answer to one key from that to the next.
 
 ## Comparing with zsh on made-up scripts
 
