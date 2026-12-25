@@ -5,6 +5,7 @@ pub(crate) use exec_mark::{marked, mirror_external_chmod};
 pub(crate) use permissions::{chmod, masked_open, mkdir, system_files};
 mod limits;
 pub(crate) use limits::validate_limit;
+mod unix_tools;
 pub(crate) use permissions::{
     ancestor_access, check_access, check_handle_access, file_access, file_rights, handle_access,
     handle_owned, id_name, identity, identity_name, owned, user_groups,
@@ -27,6 +28,7 @@ use std::{
     },
     ptr,
 };
+pub(crate) use unix_tools::{path_with_tools, tools_of_git};
 use windows_sys::Win32::{
     Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,

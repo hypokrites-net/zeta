@@ -32,7 +32,8 @@ outside WSL, other distributions, macOS and ARM computers were not tried.
 - The folder `functions` has 1,199 of the 1,241 functions of zsh, with the completions of `git`, `ssh`, `tar` and more
   than 1,500 other commands. zsh itself has none for `cargo` or `docker`; such programs
   [bring their own](docs/GUIDE.md#completions-of-programs).
-- On Windows zeta brings no `ls`, `sed` and the like. It uses those on `PATH`, for example the ones of Git for Windows.
+- On Windows zeta brings no `ls`, `sed` and the like. It uses those on `PATH`. In a terminal it also finds the ones of Git
+  for Windows by itself ([how](docs/GUIDE.md#5-on-windows)).
 - On Windows a running program cannot be suspended: `^Z` does nothing. There are no FIFOs, and `<(...)` goes through a
   temporary file.
 - `exec >file` inside a function lets go of the old output only when the function ends. A program that waits for the

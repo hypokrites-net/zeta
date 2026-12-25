@@ -138,6 +138,9 @@ These are zeta's own:
   the output of commands for terminals that use such marks. Versions of zsh after 5.9.3 do the same. If your terminal
   shows odd characters because of it, put this line into `.zshrc`. zsh 5.9.3 passes over it:
   `[[ -n $ZETA_VERSION ]] && typeset -a .term.extensions=(-query -integration)`
+- On Windows an interactive shell without an `ls` on `PATH` adds the Unix tools of Git for Windows to the end of `PATH`
+  ([more](GUIDE.md#5-on-windows)). Where there is no such Git, the first `command not found: ls` or the like is followed by a
+  line that says where to get them.
 - `cat =(echo hi) | cat` removes the temporary file afterwards. zsh leaves it.
 - `autoload -w file.zwc` loads the functions of that file, as zsh's manual says. zsh only marks them and searches
   `fpath` later.

@@ -88,6 +88,8 @@ mod temp;
 mod test_words;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod unix_tools;
 
 #[cfg(test)]
 mod control_status_tests {
@@ -657,6 +659,10 @@ struct Runtime {
     /// A hex colour loaded zsh/nearcolor, not the user. It then gives way to
     /// a terminal that turns out to have truecolor.
     nearcolor_autoloaded: bool,
+    /// An interactive shell has not said yet where to get `ls` and the like.
+    /// Its subshells share this.
+    #[cfg(windows)]
+    tools_untold: Option<Arc<std::sync::atomic::AtomicBool>>,
     host: Option<signals::Host>,
     /// The signal handlers of the process that a subshell runs in.
     #[cfg(unix)]
@@ -1528,6 +1534,8 @@ fn runtime_from_environment(
         window_source: None,
         window_kept: [false; 2],
         nearcolor_autoloaded: false,
+        #[cfg(windows)]
+        tools_untold: None,
         host: None,
         #[cfg(unix)]
         process_host: None,
@@ -2139,6 +2147,11 @@ impl<'a> Shell<'a> {
         self.autoload_notices(fds, line);
         if let Ok(mut err) = platform::file(fds, 2) {
             let message = nice_text(&e.message);
+            #[cfg(windows)]
+            let message = match self.where_tools_are(&e, err) {
+                Some(place) => format!("{message}\n{place}").into(),
+                None => message,
+            };
             if let Some((name, line)) = &e.location {
                 let name = nice_text(name);
                 if *line == 0 {

@@ -1361,7 +1361,7 @@ pub(crate) use unix::UNWATCHED;
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{directory_settled, directory_stamp, stamped_volume};
 #[cfg(windows)]
-pub(crate) use windows::{directory_stamp, stamped_volume};
+pub(crate) use windows::{directory_stamp, path_with_tools, stamped_volume, tools_of_git};
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) struct DirectoryWatch;
 #[cfg(not(any(windows, target_os = "linux")))]

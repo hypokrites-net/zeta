@@ -4,8 +4,11 @@ use crate::Result;
 use std::ffi::OsStr;
 use zeta_lex::SourceEncoding;
 
+/// The message for a missing command begins with this, before the name.
+pub(crate) const NOT_FOUND: &str = "command not found: ";
+
 pub(crate) fn command_not_found(name: &[u8]) -> Fault {
-    let mut text = String::from("command not found: ");
+    let mut text = String::from(NOT_FOUND);
     for chunk in name.utf8_chunks() {
         text.push_str(chunk.valid());
         for &byte in chunk.invalid() {

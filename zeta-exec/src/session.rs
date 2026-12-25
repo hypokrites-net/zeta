@@ -1134,6 +1134,10 @@ impl Interactive {
         s.shell.worker = platform::own_program();
         s.shell.own_process_ids();
         s.shell.host = Some(Default::default());
+        #[cfg(windows)]
+        if interactive {
+            s.shell.use_unix_tools();
+        }
         s.prepare_input(startup, interactive, args)?;
         s.terminal = s
             .shell
