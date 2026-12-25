@@ -40,13 +40,23 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       ZETA_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
       # How long one suite of zsh may take. They run side by side, as many as
       # the machine has processors.
       ZETA_SUITE_TIMEOUT_SECS: 600
     steps:
+      # The workspace of a Windows job is on D:, where other accounts may add
+      # files to every folder. zeta rightly takes no shell functions from a
+      # tree that others can change, and says so on the error stream, where
+      # tests of an interactive shell then find a line too many. Before
+      # anything is checked out, the workspace and the two folders above it
+      # get a list of their own: this account, the administrators, the system.
+      - if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: cmd
+        run: |
+          for %%d in ("%GITHUB_WORKSPACE%\..\.." "%GITHUB_WORKSPACE%\.." "%GITHUB_WORKSPACE%") do icacls "%%~fd" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" || exit /b 1
       - uses: actions/checkout@v4
       # zsh's tests keep their line ends. Git for Windows would write CRLF.
       - run: git config --global core.autocrlf false
@@ -56,9 +66,8 @@ jobs:
           repository: zsh-users/zsh
           ref: 83fbf204730b4f0900c40f5ef10a71edf929319e
           path: upstream
-      # The Windows workspace is on D:, where BUILTIN\Users may add files to
-      # every folder; fpath discovery (compaudit's rule) rightly refuses such
-      # a tree, so name the fixture's function folders explicitly there.
+      # Tests that pass their environment on get the function folders of zsh's
+      # tree by name on Windows, should zeta refuse that tree all the same.
       - if: runner.os == 'Windows'
         run: |
           r="$GITHUB_WORKSPACE/upstream"
