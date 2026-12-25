@@ -60,9 +60,9 @@ with more such cases it names the line and the figure to change and does not fai
 place of the table. The suites that drive a terminal run one at a time, the others side by side. A suite that comes
 out worse runs once more when the others have ended, alone, and that run counts.
 
-Some cases of `W01history` write to the terminal that the shell belongs to. Where there is none, as in a job of a build
-server, they fail. On Linux `script -q -e -c 'cargo run --locked -p xtask -- exec-corpus --recorded' /dev/null` gives
-them one.
+Some cases of `W01history`, six of the selected ones among them, write to the terminal that the shell belongs to. Where
+there is none, as in a job of a build server, they fail. On Linux
+`script -q -e -c 'cargo run --locked -p xtask -- exec-corpus --recorded' /dev/null` gives them one.
 
 ## Plugins
 
