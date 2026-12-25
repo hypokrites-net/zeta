@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: 0BSD
 //! The hook `zshaddhistory`, and which typed lines the history keeps. Every
 //! expected answer was printed by zsh 5.9.3.
 use std::{
