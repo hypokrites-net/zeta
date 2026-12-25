@@ -38,7 +38,24 @@ struct Found {
 #[derive(Debug, PartialEq, Eq)]
 struct Refused {
     folder: PathBuf,
-    reason: String,
+    /// The folder itself, one above it or a file in it, and what is wrong there.
+    place: PathBuf,
+    why: &'static str,
+}
+
+impl Refused {
+    /// The reason for a person. Windows can ask a server for the name of an
+    /// account, so only a shell that shows the line looks it up.
+    fn reason(&self) -> String {
+        let place = self.place.display();
+        #[cfg(windows)]
+        if self.why == CHANGED
+            && let Some(name) = super::platform::changed_by(&self.place, self.place != self.folder)
+        {
+            return format!("{place} can be changed by {name}");
+        }
+        format!("{place} {}", self.why)
+    }
 }
 
 impl Preset {
@@ -201,30 +218,19 @@ fn distrust(path: &Path, ancestor: bool) -> Option<&'static str> {
 /// Why the functions in `folder` are not used, though they are there.
 fn refusal(folder: &Path) -> Option<Refused> {
     let mut places = folder.ancestors();
-    let reason = |dir: &Path, ancestor| {
-        let why = distrust(dir, ancestor)?;
-        #[cfg(windows)]
-        if why == CHANGED
-            && let Some(name) = super::platform::changed_by(dir, ancestor)
-        {
-            return Some(format!("{} can be changed by {name}", dir.display()));
-        }
-        Some(format!("{} {why}", dir.display()))
-    };
-    let reason = places
+    let (place, why) = places
         .next()
-        .and_then(|dir| reason(dir, false))
-        .or_else(|| places.find_map(|dir| reason(dir, true)))
+        .and_then(|dir| Some((dir.to_owned(), distrust(dir, false)?)))
+        .or_else(|| places.find_map(|dir| Some((dir.to_owned(), distrust(dir, true)?))))
         .or_else(|| {
             let file = folder.join(MARK);
             let refused = matches!(checked_file(&file), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
-            refused.then(|| {
-                format!("{} belongs to or can be changed by other accounts", file.display())
-            })
+            refused.then_some((file, "belongs to or can be changed by other accounts"))
         })?;
     Some(Refused {
         folder: folder.into(),
-        reason,
+        place,
+        why,
     })
 }
 fn trusted_ancestors(dir: &Path) -> bool {
@@ -512,13 +518,14 @@ impl super::Shell<'_> {
     /// Without the line, only a missing `compinit` would show it.
     pub(super) fn tell_refused_functions(&self, fds: &super::Descriptors) {
         if let Automatic::Preset(preset) = &self.automatic_fpath
-            && let Some(Refused { folder, reason }) = preset.untold()
+            && let Some(refused) = preset.untold()
             && let Ok(mut out) = super::platform::file(fds, 2)
         {
-            let folder = folder.display();
             let _ = writeln!(
                 out,
-                "zeta: the functions in {folder} are not used: {reason}"
+                "zeta: the functions in {} are not used: {}",
+                refused.folder.display(),
+                refused.reason()
             );
         }
     }
@@ -909,18 +916,18 @@ pub(crate) mod tests {
             &format!("(A;;FA;;;S-1-15-2-1)(A;;FR;;;WD)(A;;FW;;;{gone})(A;;FW;;;WD)"),
         );
         assert_eq!(
-            own.unwrap().reason,
+            own.unwrap().reason(),
             format!("{dir} can be changed by {gone}")
         );
         // The rights of a folder above count for the one below.
         let (dir, _, below) = reason("above", &format!("(A;;0x40;;;{gone})"));
         assert_eq!(
-            below.unwrap().reason,
+            below.unwrap().reason(),
             format!("{dir} can be changed by {gone}")
         );
         // Windows has the name of this one in its own language.
         let (dir, own, _) = reason("users", "(A;;FW;;;BU)");
-        let told = own.unwrap().reason;
+        let told = own.unwrap().reason();
         let name = told
             .strip_prefix(&format!("{dir} can be changed by "))
             .unwrap();
@@ -1170,7 +1177,7 @@ pub(crate) mod tests {
         let (found, refused) = search(Some(&exe), None, None, None);
         let refused = refused.unwrap();
         assert_eq!((found.len(), &refused.folder), (0, &own));
-        assert_eq!(refused.reason, format!("{} {}", own.display(), changed()));
+        assert_eq!(refused.reason(), format!("{} {}", own.display(), changed()));
         // A folder above it counts as well, and the reason names that one.
         let inner = own.join("zeta");
         fs::create_dir_all(inner.join("functions")).unwrap();
@@ -1183,9 +1190,9 @@ pub(crate) mod tests {
         let (_, refused) = search(Some(&inner.join("zeta")), None, None, None);
         let refused = refused.unwrap();
         assert_eq!(refused.folder, inner.join("functions"));
-        assert!(refused.reason.ends_with(&changed()));
+        assert!(refused.reason().ends_with(&changed()));
         #[cfg(unix)]
-        assert!(refused.reason.starts_with(&format!("{} ", own.display())));
+        assert!(refused.reason().starts_with(&format!("{} ", own.display())));
         // The same for the library of an installation.
         let share = tmp.path().join("share/zeta");
         make_packaged_share(&share);

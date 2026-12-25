@@ -839,7 +839,8 @@ fn security_descriptor(file: &File) -> io::Result<Vec<u64>> {
 /// right. Outside of a container it counts for nobody. Inside, Windows gives
 /// only what the entries for the user and their groups allow as well, and those
 /// are judged by themselves. That holds too for all packages (S-1-15-2-1) and
-/// for all restricted ones (S-1-15-2-2).
+/// for all restricted ones (S-1-15-2-2). An app that this user runs in a
+/// container can use such an entry, as other programs of this user can.
 ///
 /// SAFETY: sid points to a valid SID for the duration of the call.
 unsafe fn of_app_container(sid: PSID) -> bool {
