@@ -75,13 +75,17 @@ fn receive_packet(mut stream: impl Read) -> io::Result<Vec<u8>> {
 
 struct WorkerState {
     ignored: Vec<String>,
-    /// The body of the ZERR trap, which a subshell keeps.
-    zerr: Option<Vec<u8>>,
+    /// The bodies of the ZERR and DEBUG traps, which a subshell keeps.
+    kept_traps: Vec<(String, Vec<u8>)>,
+    /// The table that the worker goes on with as a subshell.
+    jobs: Table,
     shell_pid: u32,
     last_pid: u32,
     last: i32,
     subshell_level: u32,
     no_cache: bool,
+    /// See the field of the shell.
+    exiting: bool,
     options: builtins::ShellOptions,
     /// UID, EUID, GID and EGID
     ids: [u32; 4],
@@ -318,20 +322,26 @@ fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<It
         .map(|(name, _)| name)
 }
 
-fn worker_zerr<'a>(sh: &'a Shell<'_>) -> Option<&'a Vec<u8>> {
-    sh.traps.get("ZERR").filter(|body| !body.is_empty())
+fn kept_traps<'s>(sh: &'s Shell<'_>) -> impl Iterator<Item = (&'s String, &'s Vec<u8>)> {
+    sh.traps
+        .iter()
+        .filter(|(name, body)| matches!(name.as_str(), "ZERR" | "DEBUG") && !body.is_empty())
 }
 
 impl WorkerState {
     fn capture(sh: &Shell<'_>, substitution: bool) -> Self {
         Self {
             ignored: worker_ignores(sh, substitution).cloned().collect(),
-            zerr: worker_zerr(sh).cloned(),
+            kept_traps: kept_traps(sh)
+                .map(|(name, body)| (name.clone(), body.clone()))
+                .collect(),
+            jobs: sh.subshell_jobs(),
             shell_pid: sh.shell_pid,
             last_pid: sh.last_pid,
             last: sh.last,
             subshell_level: sh.subshell_level,
             no_cache: sh.no_cache,
+            exiting: sh.exiting,
             options: sh.options,
             ids: privileges::current_ids(),
             automatic_fpath: sh.automatic_fpath.clone(),
@@ -506,11 +516,12 @@ impl WorkerState {
                 src.push(b'\n');
             }
         }
-        // Last, for it would run for what this text itself does.
-        if let Some(body) = &self.zerr {
+        for (name, body) in &self.kept_traps {
             src.extend(b"trap -- ");
             literal(&mut src, body);
-            src.extend(b" ZERR\n");
+            src.push(b' ');
+            src.extend(name.bytes());
+            src.push(b'\n');
         }
         Ok(src)
     }
@@ -537,7 +548,7 @@ impl WorkerState {
             self.last_pid,
             self.last as u32,
             self.subshell_level + 1,
-            u32::from(self.no_cache),
+            u32::from(self.no_cache) | u32::from(self.exiting) << 1,
         ]
         .into_iter()
         .chain(self.ids)
@@ -574,6 +585,7 @@ impl WorkerState {
             &definitions,
             &associations,
             &self.modules.encode(),
+            &self.jobs.encode()?,
             &prelude,
         ] {
             let length =
@@ -963,6 +975,16 @@ struct Process {
     state: JobState,
 }
 impl Process {
+    /// What a subshell remembers of a job of the shell around it.
+    fn snapshot(stages: Vec<platform::JobStage>, state: JobState) -> Self {
+        Self {
+            #[cfg(unix)]
+            parents: true,
+            child: None,
+            finished_stages: stages,
+            state,
+        }
+    }
     fn refresh(&mut self, block: bool) -> io::Result<JobState> {
         if let Some(child) = &self.child
             && let Some(event) = child.event(block)?
@@ -1102,7 +1124,12 @@ struct FinishedJob {
     pid: u32,
     last_pid: u32,
     status: i32,
+    /// The shell around this subshell started it: only its PID finds it here.
+    outer: bool,
 }
+/// The number that a subshell has in its own job table (Src/jobs.c,
+/// clearjobtab). No process belongs to it.
+const OWN: usize = 1;
 #[derive(Clone, Default)]
 pub(super) struct Table {
     entries: BTreeMap<usize, Job>,
@@ -1113,30 +1140,75 @@ pub(super) struct Table {
     recent: std::collections::VecDeque<FinishedJob>,
     #[cfg(windows)]
     pending_child_event: bool,
-    subshell: bool,
+    /// The shell has ended the jobs that ran when it exited.
+    hung_up: bool,
+    /// The number `OWN` stands for this subshell, until something waits for
+    /// that job or disowns it.
+    own: bool,
+    /// The jobs are those of the shell around this subshell, as they were when
+    /// it began. They can be listed, but nothing can be done to them.
+    pub(super) inherited: bool,
 }
 impl Table {
-    pub(super) fn for_subshell(&mut self, inherit_jobs: bool) {
-        if inherit_jobs {
-            self.recent.clear();
-            self.subshell = true;
-        } else {
-            *self = Self {
-                subshell: true,
-                ..Self::default()
-            };
+    /// Go on in a subshell. One of a shell with job control (`inherit`) lists
+    /// the jobs around it, and each knows the status of those that have ended.
+    pub(super) fn for_subshell(&mut self, inherit: bool) {
+        for job in &mut self.recent {
+            job.id = 0;
+            job.outer = true;
         }
+        if !self.entries.is_empty() {
+            self.leave_entries(inherit);
+        }
+        #[cfg(windows)]
+        {
+            self.pending_child_event = false;
+        }
+        self.own = true;
+        self.inherited = inherit;
+    }
+
+    fn leave_entries(&mut self, inherit: bool) {
+        let ended: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, job)| Some((id, job.state(false).ok()?.exit_status()?)))
+            .collect();
+        for (id, status) in ended {
+            self.retire_with_status(id, status, 0);
+            self.recent.back_mut().unwrap().outer = true;
+        }
+        if inherit {
+            for job in self.entries.values_mut() {
+                let state = job.state(false).unwrap_or(JobState::Running);
+                job.process = Arc::new(Mutex::new(Process::snapshot(job.stages(), state)));
+            }
+        } else {
+            self.entries.clear();
+            self.order.clear();
+            self.current = self.current.map(|_| OWN);
+            self.previous = None;
+        }
+    }
+
+    /// See `Shell::hides_own_job`.
+    pub(super) fn hide_own(&mut self) {
+        self.own = false;
+    }
+
+    fn is_own(&self, id: usize) -> bool {
+        id == OWN && self.own && !self.inherited
     }
 
     /// After a fork: the jobs stay with the other process alone. Dropping one
     /// would wait for it or close what it reads.
     #[cfg(unix)]
     pub(super) fn forget(&mut self) {
-        let subshell = self.subshell;
+        let own = self.own;
         std::mem::forget(std::mem::replace(
             self,
             Self {
-                subshell,
+                own,
                 ..Self::default()
             },
         ));
@@ -1189,6 +1261,7 @@ impl Table {
             pid: job.pid,
             last_pid: job.last_pid,
             status,
+            outer: false,
         });
         self.remove(id);
     }
@@ -1280,7 +1353,7 @@ impl Table {
     }
     // Internal jobs occupy numbers but never participate in jobspec lookup.
     fn free_slot(&self) -> usize {
-        let first = if self.subshell { 2 } else { 1 };
+        let first = if self.own { OWN + 1 } else { 1 };
         (first..)
             .find(|i| {
                 !self.entries.contains_key(i)
@@ -1296,7 +1369,6 @@ impl Table {
         child: Box<dyn JobBackend>,
         state: JobState,
     ) -> usize {
-        // The subshell itself occupies the first slot of its local job table.
         let id = self.free_slot();
         // A reused PID or job number now refers to the new job. Keep older
         // results available by PID when only the job number was reused.
@@ -1436,10 +1508,15 @@ impl Table {
     }
     // Src/jobs.c setcurjob: drop a current job that no longer exists.
     fn set_current(&mut self) {
+        if self.inherited {
+            // It looks in the subshell's own table.
+            self.current = self.current.and(self.own.then_some(OWN));
+            self.previous = None;
+        }
         for _ in 0..2 {
             if self
                 .current
-                .is_some_and(|id| !self.entries.contains_key(&id))
+                .is_some_and(|id| !self.is_own(id) && !self.entries.contains_key(&id))
             {
                 self.current = self.previous;
                 self.set_previous(None);
@@ -1488,7 +1565,7 @@ impl Table {
                 .try_fold(0usize, |n, d| {
                     n.checked_mul(10)?.checked_add(usize::from(d - b'0'))
                 })
-                .filter(|id| self.entries.contains_key(id))
+                .filter(|&id| self.is_own(id) || self.entries.contains_key(&id))
                 .ok_or_else(no_such),
             _ => if let Some(part) = name.strip_prefix('?') {
                 self.entries
@@ -1507,6 +1584,10 @@ impl Table {
     }
     // Src/jobs.c findjobnam: the newest job whose first process starts so.
     fn find_name(&self, name: &str) -> Option<usize> {
+        // It looks in the subshell's own table alone.
+        if self.inherited {
+            return None;
+        }
         self.entries
             .iter()
             .rev()
@@ -1769,7 +1850,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let last_pid = read_number(&mut bytes)?;
     let status = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
-    let no_cache = read_number(&mut bytes)? != 0;
+    let flags = read_number(&mut bytes)?;
+    let (no_cache, exiting) = (flags & 1 != 0, flags & 2 != 0);
     let mut ids = [0; 4];
     for id in &mut ids {
         *id = read_number(&mut bytes)?;
@@ -1789,6 +1871,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let associations = read_field(&mut bytes)?;
     let modules =
         modules::Snapshot::decode(read_field(&mut bytes)?).ok_or(io::ErrorKind::InvalidData)?;
+    let jobs = Table::decode(read_field(&mut bytes)?)?;
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
@@ -1850,9 +1933,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         // same name may be waiting that the parent had used up.
         shell.modules.restore(modules);
         restore_worker_associations(&mut shell, associations)?;
-        shell
-            .evaluate(prelude, "zsh", &fds)
-            .map_err(|e| io::Error::other(e.message))?;
+        shell.restore_state(prelude, &fds)?;
+        shell.jobs = jobs;
     }
     shell.history.restore_entries(history)?;
     restore_worker_functions(&mut shell, definitions)?;
@@ -1891,6 +1973,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.invocation_name = invocation.into();
     shell.argzero = argzero.into();
     shell.subshell_level = level;
+    shell.exiting = exiting;
     shell.eval_context = String::from_utf8_lossy(contexts)
         .split(':')
         .map(eval_context_entry)
@@ -1904,7 +1987,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         let _ = ready.as_ref().write_all(&[1]);
     }
     let reparse = worker_expands_aliases(mode);
-    shell.job_command = !reparse;
+    // A shell of `zpty` is its own: it sees to traps and errors itself.
+    shell.job_command = !reparse && !matches!(mode, 1 | 2);
     // This process is there for the one command, as the one that zsh forks.
     shell.job_redirections = mode == 0
         && matches!(script.list.as_slice(), [item] if item.rest.is_empty()
@@ -2020,6 +2104,122 @@ fn read_parser_options(input: &mut &[u8]) -> io::Result<zeta_parse::Options> {
         short_repeat,
         multi_func_def,
     })
+}
+
+impl Table {
+    /// For another process, where it is only to look at.
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        fn state(out: &mut Vec<u8>, state: JobState) {
+            let (kind, value) = match state {
+                JobState::Running => (0, 0),
+                JobState::Stopped(sig) => (1, sig),
+                JobState::Signaled(sig) => (2, sig),
+                JobState::Done(status) => (3, status),
+            };
+            out.push(kind);
+            out.extend(value.to_le_bytes());
+        }
+        let mut out = vec![u8::from(self.own) | u8::from(self.inherited) << 1];
+        for id in [self.current, self.previous] {
+            out.extend((id.unwrap_or(0) as u32).to_le_bytes());
+        }
+        out.extend((self.recent.len() as u32).to_le_bytes());
+        for job in &self.recent {
+            for n in [job.pid, job.last_pid, job.status as u32] {
+                out.extend(n.to_le_bytes());
+            }
+        }
+        for (&id, job) in &self.entries {
+            let process = job.process.lock().unwrap();
+            for n in [id as u32, job.pid, job.last_pid] {
+                out.extend(n.to_le_bytes());
+            }
+            write_field(&mut out, job.text.as_bytes())?;
+            write_field(&mut out, &word::directory_bytes(&job.cwd))?;
+            state(&mut out, process.state);
+            out.extend((process.finished_stages.len() as u32).to_le_bytes());
+            for stage in &process.finished_stages {
+                out.extend(stage.pid.to_le_bytes());
+                write_field(&mut out, stage.text.as_bytes())?;
+                state(&mut out, stage.state);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode(mut bytes: &[u8]) -> io::Result<Self> {
+        fn flag(bytes: &mut &[u8]) -> io::Result<u8> {
+            let (&first, rest) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+            *bytes = rest;
+            Ok(first)
+        }
+        fn text(bytes: &mut &[u8]) -> io::Result<String> {
+            Ok(String::from_utf8_lossy(read_field(bytes)?).into_owned())
+        }
+        fn state(bytes: &mut &[u8]) -> io::Result<JobState> {
+            let kind = flag(bytes)?;
+            let value = read_number(bytes)? as i32;
+            Ok(match kind {
+                0 => JobState::Running,
+                1 => JobState::Stopped(value),
+                2 => JobState::Signaled(value),
+                _ => JobState::Done(value),
+            })
+        }
+        let bytes = &mut bytes;
+        let flags = flag(bytes)?;
+        let mut mark =
+            || Ok::<_, io::Error>(Some(read_number(bytes)? as usize).filter(|&n| n != 0));
+        let mut table = Self {
+            own: flags & 1 != 0,
+            inherited: flags & 2 != 0,
+            current: mark()?,
+            previous: mark()?,
+            ..Self::default()
+        };
+        for _ in 0..read_number(bytes)? {
+            table.recent.push_back(FinishedJob {
+                id: 0,
+                pid: read_number(bytes)?,
+                last_pid: read_number(bytes)?,
+                status: read_number(bytes)? as i32,
+                outer: true,
+            });
+        }
+        while !bytes.is_empty() {
+            let id = read_number(bytes)? as usize;
+            let (pid, last_pid) = (read_number(bytes)?, read_number(bytes)?);
+            let name = text(bytes)?;
+            let cwd = word::native(read_field(bytes)?).map_err(|e| io::Error::other(e.message))?;
+            let cwd = PathBuf::from(cwd);
+            let now = state(bytes)?;
+            let mut stages = Vec::new();
+            for _ in 0..read_number(bytes)? {
+                stages.push(platform::JobStage {
+                    pid: read_number(bytes)?,
+                    text: text(bytes)?,
+                    state: state(bytes)?,
+                });
+            }
+            let job = Job {
+                cwd,
+                pid,
+                last_pid,
+                text: name,
+                subjob: None,
+                no_hup: false,
+                reported: now,
+                seen: now,
+                #[cfg(windows)]
+                child_event_reported: true,
+                modes: None,
+                process: Arc::new(Mutex::new(Process::snapshot(stages, now))),
+            };
+            table.entries.insert(id, job);
+            table.order.push(id);
+        }
+        Ok(table)
+    }
 }
 
 fn write_worker_function(
@@ -2216,10 +2416,51 @@ fn literal(buf: &mut Vec<u8>, value: &[u8]) {
 
 impl Shell<'_> {
     fn local_job_table(&mut self) {
-        if self.inherited_jobs {
+        if self.jobs.inherited {
+            let own = self.jobs.own;
             self.jobs.for_subshell(false);
-            self.inherited_jobs = false;
+            self.jobs.own = own;
         }
+    }
+
+    /// Whether a subshell of this shell can list its jobs (Src/jobs.c,
+    /// clearjobtab).
+    pub(super) fn passes_jobs_on(&self) -> bool {
+        !self.options.contains_id(opt!("posixjobs"))
+            && (self.jobs.inherited || self.options.contains_id(opt!("monitor")))
+    }
+
+    /// The job table of a subshell of this shell.
+    fn subshell_jobs(&self) -> Table {
+        let mut jobs = self.jobs.clone();
+        jobs.for_subshell(self.passes_jobs_on());
+        jobs
+    }
+
+    /// Whether the job that `cmd` is, or whose first stage it is, leaves its
+    /// subshell no entry for itself. The entry of a builtin is the job it runs
+    /// as, which it does not see. That of a group or a function ends with the
+    /// group's own job, unless this was job 1 (Src/exec.c, execcursh).
+    pub(super) fn hides_own_job(&self, cmd: &Command<'_>, first: bool) -> bool {
+        let group = || first && self.subshell_level == 0 && self.jobs.free_slot() != OWN;
+        match &cmd.form {
+            Form::Group(_) => group(),
+            Form::Simple(parts) => match parts.first() {
+                Some(Part::Word(name)) if self.functions.contains_key(name.as_bytes()) => group(),
+                Some(Part::Word("jobs" | "wait" | "kill" | "disown")) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Run text that gives this shell the state of another one. DEBUG and ZERR
+    /// are not for that.
+    fn restore_state(&mut self, text: &[u8], fds: &Descriptors) -> io::Result<()> {
+        let active = std::mem::replace(&mut self.active_traps, !signals::SIGNAL_TRAPS & !1);
+        let result = self.evaluate(text, "zsh", fds);
+        self.active_traps = active;
+        result.map(|_| ()).map_err(|e| io::Error::other(e.message))
     }
     fn ignore_substitution_signals(&mut self) -> Result<()> {
         for (sig, trap_fn) in [("INT", b"TRAPINT".as_slice()), ("QUIT", b"TRAPQUIT")] {
@@ -2288,6 +2529,7 @@ impl Shell<'_> {
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
             key_span!(Worker);
+            let mut jobs = Some(self.subshell_jobs());
             return Ok(platform::fork_substitution(
                 outer,
                 &output,
@@ -2306,8 +2548,8 @@ impl Shell<'_> {
                         child.standby_launches = Default::default();
                     }
                     child.subshell_level += 1;
-                    child.inherited_jobs = false;
-                    child.jobs.for_subshell(false);
+                    child.first_fd_revision = self.fd_revision;
+                    child.jobs = jobs.take().unwrap_or_default();
                     child.substitutions = Table::default();
                     child.output_substitutions = Table::default();
                     child.ptys = Default::default();
@@ -2353,7 +2595,7 @@ impl Shell<'_> {
                     child.last = child
                         .evaluate_substitution(code, fds)
                         .unwrap_or_else(|e| child.report(e, fds, None));
-                    child.dispatch_trap("EXIT", fds);
+                    child.exit_hooks(fds);
                     if child.close_redirections().is_err() {
                         1
                     } else {
@@ -2409,10 +2651,20 @@ impl Shell<'_> {
             JobState::Running,
         );
     }
+    /// Whether the jobs are this shell's to end. A subshell has no job control,
+    /// and neither has a script without a terminal, whatever it has set: zsh
+    /// refuses MONITOR there.
+    fn controls_jobs(&self) -> bool {
+        self.options.contains_id(opt!("monitor"))
+            && self.jobs.count() != 0
+            && (self.options.contains_id(opt!("interactive"))
+                || platform::current_terminal_modes().is_some())
+    }
+
     pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
         if self.job_warning_delay > 0
-            || !self.options.contains_id(opt!("interactive"))
             || !self.options.contains_id(opt!("checkjobs"))
+            || !self.controls_jobs()
         {
             return Ok(false);
         }
@@ -2423,15 +2675,22 @@ impl Shell<'_> {
                 JobState::Running if running => "running",
                 _ => continue,
             };
-            writeln!(platform::file(fds, 2)?, "zsh: you have {what} jobs.")?;
+            let warning = Fault::error(format!("you have {what} jobs."));
+            self.report_at(warning, fds, self.line);
             self.job_warning_delay = 2;
             return Ok(true);
         }
         Ok(false)
     }
+    /// The end of the input: a warning about jobs changes nothing any more.
+    pub(super) fn end_jobs(&mut self, fds: &Descriptors) {
+        let _ = self.warn_jobs(fds);
+        self.hangup_jobs(fds);
+    }
+
     #[cfg(windows)]
     pub(super) fn update_job_hup(&self, enabled: bool) {
-        if !self.inherited_jobs {
+        if !self.jobs.inherited {
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
                 platform::protect_programs(&job.stages(), !enabled);
             }
@@ -2439,19 +2698,22 @@ impl Shell<'_> {
     }
     // Src/signals.c killrunjobs: only running jobs get SIGHUP. A stopped
     // job is left to the kernel, which hangs up and continues an orphaned
-    // stopped process group when the shell exits.
-    pub(super) fn hangup_jobs(&self, fds: &Descriptors) {
-        if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("hup")) {
+    // stopped process group when the shell exits. It happens once: a job that
+    // a hook starts goes on.
+    pub(super) fn hangup_jobs(&mut self, fds: &Descriptors) {
+        if std::mem::replace(&mut self.jobs.hung_up, true) {
+            return;
+        }
+        if self.options.contains_id(opt!("hup")) && self.controls_jobs() {
             let mut signalled = 0;
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
                 if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {
                     signalled += 1;
                 }
             }
-            if signalled > 0
-                && let Ok(mut out) = platform::file(fds, 2)
-            {
-                let _ = writeln!(out, "zsh: warning: {signalled} jobs SIGHUPed");
+            if signalled > 0 {
+                let warning = Fault::error(format!("warning: {signalled} jobs SIGHUPed"));
+                self.report_at(warning, fds, self.line);
             }
         }
     }
@@ -2513,19 +2775,29 @@ impl Shell<'_> {
         child_fds: Descriptors,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
-        self.spawn_stage(source, child_fds, launch, None)
+        self.spawn_stage(source, None, child_fds, launch, None)
     }
 
+    /// `cmd` is the command that `source` is all of, if it is one alone, and
+    /// whether it is the first of its pipeline.
     fn spawn_stage(
         &self,
         source: &[u8],
+        cmd: Option<(&Command<'_>, bool)>,
         #[allow(unused_mut)] mut child_fds: Descriptors,
         launch: platform::Launch<'_>,
         pipeline_result: Option<&Arc<std::fs::File>>,
     ) -> Result<platform::Child> {
         #[cfg(unix)]
         self.inherit_substitution_pipes(&mut child_fds)?;
-        WorkerLaunch::capture(self, false)?.spawn(source, child_fds, launch, pipeline_result)
+        let mut worker = WorkerLaunch::capture(self, false)?;
+        if cmd.is_some_and(|(cmd, first)| self.hides_own_job(cmd, first)) {
+            worker.state.jobs.hide_own();
+        }
+        if matches!(launch, platform::Launch::Pty(_)) {
+            worker.state.jobs.for_subshell(false);
+        }
+        worker.spawn(source, child_fds, launch, pipeline_result)
     }
     /// Start a background job. BG_NICE lowers the priority of its processes.
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
@@ -2998,12 +3270,6 @@ impl Shell<'_> {
                 ..Fault::error("no job control in this shell")
             });
         }
-        if self.inherited_jobs && name == "disown" {
-            return Err(Fault {
-                builtin: Some("disown"),
-                ..Fault::error("can't manipulate jobs in subshell")
-            });
-        }
         if name == "kill" {
             return self.kill_builtin(&args, fds);
         }
@@ -3070,7 +3336,7 @@ impl Shell<'_> {
         // Noninteractive shells have no prompt loop to collect completed
         // jobs. Keep their PID statuses when listing or resolving jobspecs.
         if !interactive
-            && !self.inherited_jobs
+            && !self.jobs.inherited
             && (name == "jobs" || name == "wait" && args.iter().any(|s| s.parse::<u32>().is_err()))
         {
             let finished = self
@@ -3083,7 +3349,13 @@ impl Shell<'_> {
                 self.jobs.retire(id, status);
             }
         }
-        self.jobs.set_current();
+        if name != "jobs" || !self.jobs.inherited {
+            self.jobs.set_current();
+        }
+        let refused = || Fault {
+            builtin: Some(name),
+            ..Fault::error("can't manipulate jobs in subshell")
+        };
         // bin_fg consumes operands in order. A disown or wait can change
         // the meaning of the next jobspec, even when repeated verbatim.
         enum Target<'a> {
@@ -3094,8 +3366,14 @@ impl Shell<'_> {
         let ids: Vec<_> = if !args.is_empty() {
             args.iter().map(|s| Target::Spec(s)).collect()
         } else if matches!(name, "jobs" | "wait") || flags.contains(['a', 'r']) {
-            if next && let Some(job) = self.jobs.recent.pop_front() {
+            if next
+                && let Some(i) = self.jobs.recent.iter().position(|job| !job.outer)
+                && let Some(job) = self.jobs.recent.remove(i)
+            {
                 return Ok(job.status);
+            }
+            if name == "jobs" && self.jobs.inherited && self.options.contains_id(opt!("monitor")) {
+                return Ok(0);
             }
             self.jobs
                 .entries
@@ -3112,6 +3390,13 @@ impl Shell<'_> {
         let mut poll = Vec::new();
         let mut result = 0;
         for target in ids {
+            if self.jobs.inherited
+                && (name == "disown"
+                    || name == "wait"
+                        && matches!(target, Target::Spec(s) if s.parse::<u32>().is_err()))
+            {
+                return Err(refused());
+            }
             let id = match target {
                 Target::Live(id) => id,
                 Target::Spec(s) => match self.jobs.resolve(s) {
@@ -3157,8 +3442,15 @@ impl Shell<'_> {
                     }
                 },
             };
+            if self.jobs.is_own(id) {
+                if matches!(name, "wait" | "disown") {
+                    self.jobs.own = false;
+                }
+                result = 0;
+                continue;
+            }
             // Nothing to wait for (Src/jobs.c, bin_fg after entersubsh).
-            let inherited = self.inherited_jobs;
+            let inherited = self.jobs.inherited;
             #[cfg(unix)]
             let inherited = inherited || self.jobs.is_parents(id);
             if name == "wait" && inherited {
@@ -3384,6 +3676,7 @@ impl Shell<'_> {
             }
         }
         Ok(if name == "wait" && args.is_empty() {
+            self.jobs.own = false;
             0
         } else {
             result
@@ -3558,7 +3851,18 @@ impl Shell<'_> {
                 })
             };
             let result = if target.starts_with('%') {
-                self.jobs.resolve(target).and_then(|id| {
+                self.jobs.set_current();
+                let id = self.jobs.resolve(target);
+                if id.is_err() && self.options.contains_id(opt!("posixbuiltins")) {
+                    errors += 1;
+                    continue;
+                }
+                id.and_then(|id| {
+                    // Src/jobs.c, bin_kill: the entry it finds in the
+                    // subshell's own table has no process.
+                    if self.jobs.inherited || self.jobs.is_own(id) {
+                        return Ok(());
+                    }
                     let job = &self.jobs.entries[&id];
                     let stopped = matches!(job.state(false), Ok(JobState::Stopped(_)));
                     job.signal(sig).map_err(failed)?;
@@ -3573,6 +3877,17 @@ impl Shell<'_> {
                 #[cfg(unix)]
                 if self.queue_parent_signal(pid as u32, sig) {
                     continue;
+                }
+                // The others end or stop the shell, but not this subshell.
+                #[cfg(unix)]
+                if pid as u32 == self.shell_pid
+                    && sig != 0
+                    && !matches!(
+                        sig,
+                        libc::SIGCHLD | libc::SIGCONT | libc::SIGWINCH | libc::SIGURG
+                    )
+                {
+                    self.leave_shell_process();
                 }
                 if pid == self.signal_pid(std::process::id()) as i32
                     && sig > 0

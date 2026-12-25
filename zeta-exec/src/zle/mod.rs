@@ -21,6 +21,7 @@ mod tests;
 mod undo;
 use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
+    session::Progress,
 };
 pub(crate) use display::{Abilities, Attributes, NearColor, Palette, parse_highlight_sgr};
 use display::{Display, Prompt};
@@ -3208,6 +3209,7 @@ impl Interactive {
                         decoder.push(keys);
                     }
                     decoder.line_aborted();
+                    self.abandon(pre.as_bytes(), |_| term.release())?;
                     pre.clear();
                     continue;
                 }
@@ -3237,13 +3239,12 @@ impl Interactive {
             let mut started = false;
             let submitted =
                 self.submit_interactive(pre.as_bytes(), e.result == Outcome::Eof, |event| {
-                    if event.is_none() {
-                        term.release()?;
-                    }
-                    if let Some(s) = event {
+                    if let Progress::Line(s) = event {
                         term.write(s)?;
-                        term.write(b"\r\n")?;
-                    } else if integration.output {
+                        return term.write(b"\r\n");
+                    }
+                    term.release()?;
+                    if integration.output && matches!(event, Progress::Run) {
                         term.write(b"\x1b]133;C\x1b\\")?;
                         started = true;
                     }

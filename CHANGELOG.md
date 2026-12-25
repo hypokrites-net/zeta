@@ -22,6 +22,6 @@ Known limits:
 
 - Windows cannot suspend a program (`^Z`), has no FIFOs, and `<(...)` goes through a temporary file.
 - `exec >file` inside a function lets go of the old output only when the function ends.
-- No restricted mode, no compiled third-party modules, no `zshaddhistory` hook, and no databases of GDBM itself.
+- No restricted mode, no compiled third-party modules, and no databases of GDBM itself.
 - Named references and other features newer than zsh 5.9.3 are unfinished.
 - Tried on Windows 11 and on Ubuntu 24.04 in WSL 2 only.

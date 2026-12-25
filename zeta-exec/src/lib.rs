@@ -642,7 +642,6 @@ struct Runtime {
     function_depth: usize,
     #[cfg(unix)]
     continuation: bool,
-    inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     /// The last size reported by the terminal, with zero for unknown axes.
     window: Option<(usize, usize)>,
@@ -709,6 +708,9 @@ struct Runtime {
     /// The next list is the command of a background job. Its status is seen to
     /// where the job is waited for.
     job_command: bool,
+    /// The address of the command that this process or thread was made for. As
+    /// a subshell it is that process, not one more inside it.
+    own_command: Option<usize>,
     /// Its redirections stay. Nothing of this process needs what they replace.
     job_redirections: bool,
     /// The table such a command left behind.
@@ -746,6 +748,8 @@ struct Runtime {
     // them is this command's own redirection, not an inherited closed output.
     command_redirections: std::collections::BTreeSet<i32>,
     fd_revision: u64,
+    /// The revision this shell or subshell began with.
+    first_fd_revision: u64,
     styles: Shared<Vec<zutil::Style>>,
     keymaps: zle::Keymaps,
     widgets: Shared<BTreeMap<String, Vec<u8>>>,
@@ -793,6 +797,8 @@ struct Runtime {
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
+    /// The number of the line that was typed, while it is not that of an event.
+    typed_line: Option<usize>,
     variables: params::Variables,
     scopes: Vec<Shared<HashMap<String, Saved>>>,
     // Caller bindings skipped by parameter lookup, still live for child exports.
@@ -826,6 +832,8 @@ struct Runtime {
     pipeline: Vec<i32>,
     zerr_pipeline: Option<Vec<i32>>,
     jump: Option<Jump>,
+    /// `EndInput` came from `${name?}`: a hook that ends so takes the line along.
+    hard_error: bool,
     depth: usize,
     calls: usize,
     // Function depth when this subshell was made (zsh forklevel).
@@ -843,6 +851,9 @@ struct Runtime {
     exit_traps: ExitTraps,
     // The exit builtin's chosen status survives execution of an EXIT trap.
     explicit_exit_status: Option<i32>,
+    /// `exit` was called and the last hooks run. A subshell of theirs ends
+    /// without them (Src/builtin.c, shell_exiting).
+    exiting: bool,
     exit_previous_status: Option<i32>,
     // A return or exit suspended while an always block runs.
     cleanup_status: Option<CleanupStatus>,
@@ -1252,7 +1263,6 @@ pub(crate) fn run_with(
         shell.update_descriptors(revision, &mut fds);
     }
     shell.exit_hooks(&fds);
-    shell.hangup_jobs(&fds);
     drop(fds);
     let last = if shell.close_redirections().is_err() {
         1
@@ -1307,23 +1317,37 @@ fn last_command<'a>(mut list: &'a List<'a>) -> Option<&'a Command<'a>> {
     }
 }
 
-// A final external command in -c can replace the shell, including through
-// final groups and subshells. A pipeline or pending command needs a parent.
-fn ends_command_string(mut list: &List<'_>, cmd: &Command<'_>) -> bool {
-    while let Some(item) = list.last() {
-        let pipe = item.rest.last().map_or(&item.first, |(_, p)| p);
-        let [last] = pipe.commands.as_slice() else {
-            break;
-        };
-        if item.end != Terminator::Sync || pipe.prefix.is_some() {
-            break;
-        }
-        match &last.form {
-            Form::Subshell(body) | Form::Group(body) => list = body,
-            _ => return std::ptr::eq(cmd, last),
-        }
+// A final external command or subshell in -c can replace the shell, including
+// through final groups and subshells. A pipeline or pending command needs a
+// parent.
+fn ends_command_string(list: &List<'_>, cmd: &Command<'_>) -> bool {
+    let Some(item) = list.last() else {
+        return false;
+    };
+    let pipe = item.rest.last().map_or(&item.first, |(_, p)| p);
+    let [last] = pipe.commands.as_slice() else {
+        return false;
+    };
+    if item.end != Terminator::Sync || pipe.prefix.is_some() {
+        return false;
     }
-    false
+    std::ptr::eq(cmd, last)
+        || match &last.form {
+            Form::Subshell(body) | Form::Group(body) => ends_command_string(body, cmd),
+            Form::If {
+                branches,
+                otherwise,
+            } => branches
+                .iter()
+                .map(|(_, body)| body)
+                .chain(otherwise)
+                .any(|body| ends_command_string(body, cmd)),
+            Form::Case { arms, .. } => arms
+                .iter()
+                .filter(|arm| arm.action == CaseAction::Stop)
+                .any(|arm| ends_command_string(&arm.body, cmd)),
+            _ => false,
+        }
 }
 
 pub(crate) fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
@@ -1498,7 +1522,6 @@ fn runtime_from_environment(
         function_depth: 0,
         #[cfg(unix)]
         continuation: false,
-        inherited_jobs: false,
         fd_handlers: Default::default(),
         window: None,
         window_stale: false,
@@ -1536,6 +1559,7 @@ fn runtime_from_environment(
         suppress_error: ErrorSuppression::None,
         error_handled: false,
         job_command: false,
+        own_command: None,
         job_redirections: false,
         job_descriptors: None,
         exit_trap_status: None,
@@ -1563,6 +1587,7 @@ fn runtime_from_environment(
         permanent_fds: Default::default(),
         command_redirections: Default::default(),
         fd_revision: 0,
+        first_fd_revision: 0,
         styles: Default::default(),
         keymaps: zle::Keymaps::default(),
         widgets: Default::default(),
@@ -1579,6 +1604,7 @@ fn runtime_from_environment(
         history: history::History::default(),
         history_stack: vec![],
         active_event: None,
+        typed_line: None,
         cwd,
         cwd_anchor: None,
         old_cwd,
@@ -1642,6 +1668,7 @@ fn runtime_from_environment(
         pipeline: Vec::new(),
         zerr_pipeline: None,
         jump: None,
+        hard_error: false,
         depth: 0,
         calls: 0,
         fork_calls: 0,
@@ -1651,6 +1678,7 @@ fn runtime_from_environment(
         exit_trap_posix: false,
         exit_traps: ExitTraps::All,
         explicit_exit_status: None,
+        exiting: false,
         exit_previous_status: None,
         cleanup_status: None,
         in_eval: false,
@@ -1690,6 +1718,7 @@ impl<'a> Shell<'a> {
             child.standby_launches = Default::default();
         }
         child.subshell_level += 1;
+        child.first_fd_revision = self.fd_revision;
         #[cfg(unix)]
         if self.subshell_level == 0 && self.has_any_traps() {
             child.parent_traps = self.signal_traps();
@@ -1721,13 +1750,7 @@ impl<'a> Shell<'a> {
         child.helpers += std::mem::take(&mut child.crossed);
         child.waiting = 0;
         child.moved_command = false;
-        // A monitored shell saves its job table for listings in subshells.
-        // Background jobs and their exit statuses belong to the parent.
-        let inherit_jobs = !self.options.contains_id(opt!("posixjobs"))
-            && (self.inherited_jobs || self.options.contains_id(opt!("monitor")))
-            && child.jobs.count() != 0;
-        child.inherited_jobs = inherit_jobs;
-        child.jobs.for_subshell(inherit_jobs);
+        child.jobs.for_subshell(self.passes_jobs_on());
         child.ancestor_loops |= child.loops != 0;
         child.loops = 0;
         child.pipeline_result = None;
@@ -1922,8 +1945,7 @@ impl<'a> Shell<'a> {
     /// Command and process substitutions: zsh keeps lineno while it runs the
     /// substitution's text, so its lines count on from the enclosing command.
     fn evaluate_substitution(&mut self, bytes: &[u8], fds: &Descriptors) -> Result<i32> {
-        let line = self.line.max(1);
-        self.evaluate_at(bytes, self.name, fds, line)
+        self.evaluate_at(bytes, self.name, fds, self.line)
     }
     fn evaluate_at(
         &mut self,
@@ -2254,6 +2276,22 @@ impl<'a> Shell<'a> {
             self.last = self.report(error.into(), effective, None);
         }
     }
+    /// `fds` with what `exec` has changed in this shell since `revision`.
+    fn redirected_since<'d>(
+        &self,
+        revision: u64,
+        fds: &'d Descriptors,
+    ) -> std::borrow::Cow<'d, Descriptors> {
+        let mut now = std::borrow::Cow::Borrowed(fds);
+        if self.fd_revision != revision {
+            for (&fd, (change, file)) in self.permanent_fds.iter() {
+                if *change > revision {
+                    now.to_mut().insert(fd, file.clone());
+                }
+            }
+        }
+        now
+    }
     fn list_items(&mut self, list: &'a [ListItem<'a>], effective: &mut Descriptors) -> i32 {
         let mut revision = self.fd_revision;
         if list.is_empty() {
@@ -2278,7 +2316,8 @@ impl<'a> Shell<'a> {
                 continue;
             }
             let before = self.options.contains_id(opt!("debugbeforecmd"));
-            if before && self.prepare_debug(item.source) {
+            // The trap has run for a job in the shell that started it.
+            if before && !job_command && self.prepare_debug(item.source) {
                 let errexit = self.options.remove_id(opt!("errexit"));
                 let command = functions::debug_command(item, self.script, self.encoding);
                 let previous = self.variables.replace(
@@ -2305,17 +2344,17 @@ impl<'a> Shell<'a> {
                     continue;
                 }
             }
-            if item.end != Terminator::Sync {
+            let pipes = (item.end == Terminator::Sync).then(|| {
+                std::iter::once((None, &item.first))
+                    .chain(item.rest.iter().map(|(op, p)| (Some(op), p)))
+            });
+            if pipes.is_none() {
                 self.last = match self.background(item, effective) {
                     Ok(()) => 0,
                     Err(e) => self.report(e, effective, None),
                 };
-                continue;
             }
-            for (i, (op, pipe)) in std::iter::once((None, &item.first))
-                .chain(item.rest.iter().map(|(op, p)| (Some(op), p)))
-                .enumerate()
-            {
+            for (i, (op, pipe)) in pipes.into_iter().flatten().enumerate() {
                 if self.jump.is_some() {
                     break;
                 }
@@ -2337,6 +2376,9 @@ impl<'a> Shell<'a> {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
                     self.error_handled = false;
+                    if job_command && let [cmd] = pipe.commands.as_slice() {
+                        self.own_command = Some(std::ptr::from_ref(cmd) as usize);
+                    }
                     let checked_in_body = self.eval_pipeline(pipe, effective);
                     self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
@@ -2401,7 +2443,7 @@ impl<'a> Shell<'a> {
             }
             // DEBUG observes one whole sublist. A group or sourced script
             // may have left the line at its last inner command.
-            if !before && self.prepare_debug(item.source) {
+            if !before && !job_command && self.prepare_debug(item.source) {
                 self.dispatch_trap("DEBUG", effective);
                 if revision != self.fd_revision {
                     self.update_descriptors(revision, effective);
@@ -2662,6 +2704,9 @@ impl<'a> Shell<'a> {
                     fds.insert(1, Some(Arc::new(writer)));
                     connected.insert(1, Direction::Output);
                     let mut child = self.subshell(true);
+                    if self.hides_own_job(cmd, i == 0) {
+                        child.jobs.hide_own();
+                    }
                     let pipe_err = *link == Pipe::StdoutStderr;
                     workers.push(if let Some(ids) = &processes {
                         Worker::Process(child.start_stage(
@@ -2739,12 +2784,13 @@ impl<'a> Shell<'a> {
         pipe_err: bool,
     ) -> io::Result<StageEnd> {
         let exit_fds = fds.clone();
+        self.own_command = Some(std::ptr::from_ref(cmd) as usize);
         let (code, mut info) = self.command(cmd, fds, connected, pipe_err);
         self.last = code;
-        self.dispatch_trap("EXIT", &exit_fds);
+        self.exit_hooks(&exit_fds);
         self.close_redirections()?;
         Ok((
-            platform::process_status(code),
+            platform::process_status(self.last),
             self.jump,
             info.stage_usage.pop().flatten(),
         ))
@@ -2776,6 +2822,24 @@ impl<'a> Shell<'a> {
             && !self.has_any_traps()
     }
 
+    /// Whether zsh would run `cmd`, an external command or a subshell, in place
+    /// of this shell, the last of a `-c` string (Src/exec.c, "fake exec"). No
+    /// hook follows then, and nobody ends the jobs.
+    fn replaces_shell(&self, cmd: &Command<'_>) -> bool {
+        // Something is left to remove after it.
+        #[cfg(unix)]
+        if !self.substitution_pipes.is_empty() || self.jobs.has_substitution_files() {
+            return false;
+        }
+        self.subshell_level == 0
+            && self.eval_context.as_slice() == ["cmdarg"]
+            // An ignored signal is no trap here.
+            && self.traps.iter().all(|(_, body)| body.is_empty())
+            && !self.functions.has_traps()
+            && ends_command_string(&self.script.list, cmd)
+            && self.substitution_files.is_empty()
+    }
+
     /// End the shell at once: of the functions left behind only the innermost
     /// one still runs its EXIT trap, and that hides the shell's own.
     fn exit_in_place(&mut self) {
@@ -2783,6 +2847,17 @@ impl<'a> Shell<'a> {
             self.exit_traps = ExitTraps::Innermost;
         }
         self.jump = Some(Jump::Exit);
+    }
+
+    /// Whether `exit`, or a `return` that stands for it, ends this shell.
+    fn called_exit(&self) -> bool {
+        self.jump == Some(Jump::Exit) && self.explicit_exit_status.is_some()
+    }
+
+    /// The same of an `exit` in the EXIT trap. One in a function TRAPEXIT only
+    /// chooses the status.
+    fn trap_called_exit(&self) -> bool {
+        self.called_exit() && !self.functions.contains_key(b"TRAPEXIT".as_slice())
     }
 
     fn exit_without_traps(&mut self) {
@@ -2799,6 +2874,7 @@ impl<'a> Shell<'a> {
     }
 
     fn abort_expansion(&mut self) {
+        self.hard_error = false;
         // eval clears EndEval after the string it ran. An interactive shell
         // must not turn that contained failure into the end of the whole input.
         self.jump = Some(if self.in_eval {
@@ -3113,6 +3189,7 @@ impl<'a> Shell<'a> {
                     }
                     let context = (!temporary.contains_key("SHLVL")).then_some(cmd);
                     let named = !prepared.words.is_empty();
+                    let last = self.replaces_shell(cmd);
                     let result = self.execute_simple(prepared, &io.fds, &mut external, context);
                     self.source_trace_fd = previous;
                     if named
@@ -3121,6 +3198,7 @@ impl<'a> Shell<'a> {
                     {
                         self.print_exit_value(code, &io.fds);
                     }
+                    self.replaced |= last && external;
                     if replacing
                         && (result.is_ok() || !self.options.contains_id(opt!("interactive")))
                     {
@@ -3341,11 +3419,16 @@ impl<'a> Shell<'a> {
         match &cmd.form {
             Form::Group(body) => Ok(self.list_in_place(body, fds)),
             Form::Subshell(body) => {
+                let last = self.replaces_shell(cmd);
                 #[cfg(target_os = "linux")]
                 if let Some(result) = self.foreground_subshell(cmd, body, fds) {
+                    self.replaced |= last;
                     return result;
                 }
                 let mut child = self.subshell(false);
+                if self.own_command == Some(std::ptr::from_ref(cmd) as usize) {
+                    child.subshell_level = self.subshell_level;
+                }
                 if self.ends_process(cmd) {
                     // Nothing in this process runs after it.
                     child.owns_process = self.owns_process;
@@ -3355,9 +3438,10 @@ impl<'a> Shell<'a> {
                 let before = child.interrupts;
                 child.contain(fds, |child| {
                     child.list(body, fds);
-                    child.dispatch_trap("EXIT", fds);
+                    child.exit_hooks(fds);
                     Ok(child.close_redirections()?)
                 })?;
+                self.replaced |= last;
                 self.settle_interrupt(before, &child);
                 let code = child.last;
                 if child.jump.is_some_and(Jump::leaves_subshell) {
@@ -4029,6 +4113,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
+        let fd_revision = self.fd_revision;
         self.push_frame(name.unwrap_or(b"(anon)"), location, true, zero.as_deref());
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
@@ -4232,7 +4317,7 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), v);
             }
             self.last = code;
-            self.dispatch_trap("EXIT", fds);
+            self.dispatch_trap("EXIT", &self.redirected_since(fd_revision, fds));
             // `return` with another status from TRAPEXIT is an error to the
             // caller.
             if let Some(code) = self.exit_trap_status.take()
@@ -4450,6 +4535,7 @@ impl<'a> Shell<'a> {
                     child.contain(fds, |child| {
                         child.last =
                             child.call_function(b"command_not_found_handler", words, fds)?;
+                        child.exit_hooks(fds);
                         Ok(())
                     })?;
                     return Ok(Stage::Finished(child.last));
@@ -4477,7 +4563,9 @@ impl<'a> Shell<'a> {
                     .iter()
                     .any(|context| matches!(context.as_ref(), "file" | "filecode"));
         if is_exit && self.warn_jobs(fds)? {
-            return Ok(1);
+            // The message is an error like any other. It ends the line.
+            self.abort_expansion();
+            return Ok(0);
         }
         let code = match args {
             [] => self.last,

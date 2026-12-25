@@ -89,7 +89,12 @@ impl Baseline {
             || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
-            || self.state.zerr.as_ref() != worker_zerr(sh)
+            || self
+                .state
+                .kept_traps
+                .iter()
+                .map(|(name, body)| (name, body))
+                .ne(kept_traps(sh))
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
 
@@ -98,7 +103,12 @@ impl Baseline {
             return Ok(None);
         }
         let mut job = vec![0; 4]; // Transferred descriptor count, filled at dispatch.
-        for n in [sh.last_pid, sh.last as u32, sh.subshell_level + 1] {
+        for n in [
+            sh.last_pid,
+            sh.last as u32,
+            sh.subshell_level + 1,
+            u32::from(sh.exiting),
+        ] {
             job.extend(n.to_le_bytes());
         }
         write_field(&mut job, sh.eval_context.join(":").as_bytes())?;
@@ -119,6 +129,7 @@ impl Baseline {
             write_field(&mut positional, value)?;
         }
         write_field(&mut job, &positional)?;
+        write_field(&mut job, &sh.subshell_jobs().encode()?)?;
         let mut reset = vec![];
         self.state.variables.changes(&sh.variables, |name, _| {
             write_field(&mut reset, name.as_bytes())
@@ -604,12 +615,14 @@ pub(super) fn run_job(
     let last_pid = read_number(&mut bytes)?;
     let last = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
+    let exiting = read_number(&mut bytes)? != 0;
     let contexts = read_field(&mut bytes)?;
     let invocation = read_field(&mut bytes)?;
     let zero = read_field(&mut bytes)?;
     let options = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
     let mut positional = read_field(&mut bytes)?;
+    let jobs = Table::decode(read_field(&mut bytes)?)?;
     let mut reset = read_field(&mut bytes)?;
     let changes = read_field(&mut bytes)?;
     while !reset.is_empty() {
@@ -620,12 +633,12 @@ pub(super) fn run_job(
         let aliases = std::mem::take(&mut sh.aliases);
         let global = std::mem::take(&mut sh.global_aliases);
         let suffix = std::mem::take(&mut sh.suffix_aliases);
-        sh.evaluate(changes, "zsh", &fds)
-            .map_err(|e| io::Error::other(e.message))?;
+        sh.restore_state(changes, &fds)?;
         sh.aliases = aliases;
         sh.global_aliases = global;
         sh.suffix_aliases = suffix;
     }
+    sh.jobs = jobs;
     sh.history.apply_delta(history)?;
     let mut args = vec![];
     while !positional.is_empty() {
@@ -649,6 +662,7 @@ pub(super) fn run_job(
     sh.last_pid = last_pid;
     sh.last = last;
     sh.subshell_level = level;
+    sh.exiting = exiting;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
     Ok(run(&script, &source, "zsh", &mut sh.state, fds).last)
@@ -714,16 +728,18 @@ mod tests {
     }
 
     #[test]
-    fn a_standby_from_before_a_zerr_trap_is_retired() {
+    fn a_standby_from_before_a_kept_trap_is_retired() {
         let tmp = tempfile::tempdir().unwrap();
         let mut session =
             Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
         let sh = &mut session.shell;
-        let base = Baseline::capture(sh);
         let fds = Descriptors::new();
-        assert_eq!(sh.evaluate(b"trap : ZERR", "trap", &fds).unwrap(), 0);
-        assert!(!base.compatible(sh));
-        assert!(Baseline::capture(sh).compatible(sh));
+        for trap in [b"trap : ZERR", b"trap : DEBUG".as_slice()] {
+            let base = Baseline::capture(sh);
+            assert_eq!(sh.evaluate(trap, "trap", &fds).unwrap(), 0);
+            assert!(!base.compatible(sh));
+            assert!(Baseline::capture(sh).compatible(sh));
+        }
     }
 
     #[test]
@@ -1023,6 +1039,7 @@ mod tests {
             .evaluate(b"to_remove=x; value=old; f() { :; }", "test", &fds)
             .unwrap();
         parent.history.inject(&vec![b'x'; 16_384]);
+        parent.options.insert_id(opt!("monitor"));
         let mut child = parent.subshell(false);
         let base = Baseline::capture(parent);
         parent
@@ -1033,6 +1050,8 @@ mod tests {
             )
             .unwrap();
         parent.last_pid = 777;
+        parent.exiting = true;
+        crate::jobs::tests::Simulated::insert(&mut parent.jobs, 71, "other", None);
         assert!(
             base.state
                 .variables
@@ -1042,7 +1061,8 @@ mod tests {
         let job = base
             .job(
                 parent,
-                b"[[ -z $to_remove && $value = new && $2 = two && $! = 777 ]]",
+                b"[[ -z $to_remove && $value = new && $2 = two && $! = 777 \
+                    && $jobtexts[1] = other ]]",
             )
             .unwrap()
             .unwrap();
@@ -1062,6 +1082,7 @@ mod tests {
             0
         );
         assert_eq!(child.history.entries(), parent.history.entries());
+        assert!(child.exiting);
         parent
             .evaluate(b"alias -s txt=print", "test", &fds)
             .unwrap();

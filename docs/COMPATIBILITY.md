@@ -130,6 +130,7 @@ Where a suite of the development version asks for another answer than 5.9.3 give
 | `kill a` | `invalid pid: a` | `illegal pid: a` |
 | `a=(1); shift 5 a` | `shift count must be <= ${#a}` | `shift count must be <= $#` |
 | the text for a missing file | `No such file or directory` | `no such file or directory` |
+| `(sleep 1 & jobs)` | `[2]  + running    sleep 1` | `[2]    running    sleep 1` |
 
 These are zeta's own:
 
@@ -143,6 +144,9 @@ These are zeta's own:
 - A redirection that fails is always reported. zsh says nothing when the error output of that command was redirected.
 - There is no restricted mode. `zeta -r`, `setopt restricted` and a program name that begins with `r` end the shell with
   a message, so that no shell only seems to be confined.
+- If the hook `zshaddhistory` itself runs `exit`, `fc -W` or `fc -A`, the newest line before it is written to the file too.
+  zsh leaves that one out. `^C` in the hook always keeps its line out of the history. In zsh the line can stay when the
+  hook was in a loop.
 - Very large results end with a message such as `brace expansion too large`, where zsh goes on until memory is used up.
   The limit for one expansion is 1 GiB. Functions may call each other 500 deep as in zsh, and up to 5000 deep with
   `FUNCNEST`.
@@ -153,15 +157,16 @@ What a user can meet. Each was tried in this version, except where the line says
 
 - `exec >file` inside a function, a sourced file or `eval` lets go of the old output only when that function, file or
   `eval` ends. Who reads that output through a pipe waits as long. At the top of a script it is let go at once.
-- The hook `zshaddhistory` is not called, so it cannot keep a line out of the history.
-- `(exit)` does not run the `zshexit` hook in the subshell. zsh does.
 - The line editor does not call the widgets `zle-keymap-select`, `zle-isearch-update`, `zle-isearch-exit` and
   `zle-history-line-set`.
 - A widget of the line editor reads its standard input from the terminal, where zsh gives it `/dev/null`. One that runs
   `cat` without a file waits until `^C`.
 - A signal that comes while the trap of another signal runs has its trap run after that one. zsh runs it at once.
+- On Linux `(/bin/kill $$; print x)` ends the subshell too, as it is a part of the shell's process. With the builtin `kill`
+  it goes on, as in zsh, but can then no longer `wait` for jobs that it started before.
 - `^Z` does nothing on a subshell whose output goes to several files, as in `( sleep 20 ) >a >b`.
-- `wait %1` in a subshell does not know the jobs of the shell around it.
+- `wait %1` in a subshell, for a job of the shell around it, says at once that the job is done, as in zsh. The status is
+  always 0. In zsh it is that of the program that ran last.
 - `ztie -d db/gdbm` keeps files in a format of zeta's own and cannot read those of zsh ([modules](MODULES.md#databases)).
 - `zsh/newuser` and compiled modules of others cannot be loaded.
 - Named references (`typeset -n`), namespaces and `zsh/random` belong to the version of zsh after 5.9.3. A part of the
@@ -191,6 +196,7 @@ in this list. If one matters to you, please report it.
 - **Stopped jobs.** Windows has no signals to stop and continue a program. `^Z` does nothing while a program runs, and
   `kill -STOP` on a program fails with `operation not supported`. Background jobs work.
 - **Copies of a running shell.** `clone` says `not supported on this system`.
+- **Signals from a subshell to the shell.** `$$` in `( )` is a number of the subshell's own, so `(kill $$)` ends only that.
 - **FIFOs, device files, sticky bits.** `[[ -p ]]`, `[[ -b ]]`, `[[ -c ]]`, `[[ -S ]]`, `[[ -g ]]`, `[[ -u ]]` and `[[ -k ]]` are
   false. A FIFO that `mkfifo` of Git for Windows makes is known to the programs of Git only.
 - **`<(...)` and `>(...)`** use temporary files: the command inside ends before the one outside starts.

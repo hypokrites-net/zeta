@@ -202,7 +202,7 @@ fn the_list_is_that_of_zsh_after_reading_repeated_lines() {
 fn the_exit_hooks_run_last() {
     for (script, status, out) in [
         (
-            "zshexit() { print bye $? }; print hi; (exit 4)",
+            "zshexit() { print bye $? }; f() { return 4 }; print hi; f",
             4,
             "hi\nbye 4\n",
         ),

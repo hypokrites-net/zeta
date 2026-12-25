@@ -39,7 +39,6 @@ outside WSL, other distributions, macOS and ARM computers were not tried.
   end of that output waits as long.
 - zeta opens no network connection of its own. Only the modules `zsh/net/tcp` and `zsh/zftp` do, when a script uses them.
 - There is no restricted mode, and compiled modules made for zsh (`.so`, `.dll`) cannot be loaded.
-- The hook `zshaddhistory` is not called.
 - Making zeta the default shell was tested only with made-up settings, not yet on a real account.
 
 ## Building

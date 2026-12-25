@@ -1,6 +1,6 @@
 // fc, history and r follow zsh Src/builtin.c (bin_fc/fclist). See THIRD-PARTY-NOTICES.md.
 use super::*;
-use history::{History, WriteMode};
+use history::{History, Origin, WriteMode};
 use std::io::Read;
 
 #[derive(Clone)]
@@ -305,7 +305,16 @@ impl Shell<'_> {
         }
         Ok(0)
     }
+    /// `print -s` can take away the event of the line that runs, when that one
+    /// was not to stay, and give its number to the new event.
+    pub(super) fn injected_event(&mut self, event: Option<usize>) {
+        if event == self.active_event {
+            self.active_event = None;
+            self.typed_line = event;
+        }
+    }
     pub(super) fn finish_history_event(&mut self) {
+        self.typed_line = None;
         let end = history::now();
         if let Some(n) = self.active_event.take() {
             self.history.finish(n, end);
@@ -330,6 +339,10 @@ impl Shell<'_> {
     /// its own in the list; between two typed lines the next one counts.
     fn history_now(&self) -> Now {
         let newest = self.history.number as i64;
+        if let Some(line) = self.typed_line {
+            let line = line as i64;
+            return Now { line, newest };
+        }
         match self.active_event {
             Some(line) => Now {
                 line: line as i64,
@@ -364,12 +377,17 @@ impl Shell<'_> {
         if self.options.contains_id(opt!("interactive")) {
             self.save_history(fds);
         }
-        let ctx = self.history_stack.pop().unwrap();
-        self.restore(ctx.parameters);
-        self.history = ctx.history;
-        self.active_event = ctx.active;
-        self.history_settings();
+        self.drop_history();
         0
+    }
+    /// Go back to the history before `fc -p`, without saving this one.
+    pub(super) fn drop_history(&mut self) {
+        if let Some(ctx) = self.history_stack.pop() {
+            self.restore(ctx.parameters);
+            self.history = ctx.history;
+            self.active_event = ctx.active;
+            self.history_settings();
+        }
     }
     pub(super) fn fc(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let flags = Flags::parse(name, args)?;
@@ -532,7 +550,6 @@ impl Shell<'_> {
     }
 
     fn replay(&mut self, mut code: Vec<u8>, flags: &Flags, fds: &Descriptors) -> Result<i32> {
-        let active = self.active_event;
         let editor = flags.editor.map(<[u8]>::to_vec).unwrap_or_else(|| {
             self.get("FCEDIT")
                 .or_else(|| self.get("EDITOR"))
@@ -567,9 +584,17 @@ impl Shell<'_> {
         let mut echo = code.clone();
         echo.push(b'\n');
         crate::redirect::write_fd(self, fds, 2, &echo)?;
-        if self.options.contains_id(opt!("interactive")) {
-            self.history.remove_current(active);
-            self.active_event = self.history.record(&code, history::now());
+        // The event is a line of its own only where the shell reads lines, not
+        // in a sourced file (Src/hist.c, hbegin).
+        if self.options.contains_id(opt!("interactive"))
+            && self.options.contains_id(opt!("shinstdin"))
+        {
+            if let Some(line) = self.active_event.take() {
+                self.history.finish(line, history::now());
+            }
+            if !self.keep_line(&code, true, Some(Origin::Typed), fds) {
+                return Ok(self.last);
+            }
         }
         if self.calls >= 128 {
             return Err(Fault::error("history recursion limit exceeded"));
@@ -577,6 +602,13 @@ impl Shell<'_> {
         self.calls += 1;
         let result = self.evaluate(&code, self.name, fds);
         self.calls -= 1;
+        // Src/init.c, loop: the loop that reads the event is a subshell's last.
+        if self.subshell_level != 0 && self.jump.is_none() {
+            if let Ok(status) = result {
+                self.last = status;
+            }
+            self.exit_without_traps();
+        }
         result
     }
 }
