@@ -55,7 +55,11 @@ ALLOWED = [
 ]
 HASH = re.compile(r"(?<![0-9A-Za-z_#])[0-9a-f]{7,40}(?![0-9A-Za-z_])")
 # Commits of zsh that the texts name.
-ZSH_COMMITS = ("a37653f18db2cc0cc05378b3d6d21d95bcd6f7de", "b028730f2476139d657ff4e329ff5c9a6f9781f7")
+ZSH_COMMITS = (
+    "a37653f18db2cc0cc05378b3d6d21d95bcd6f7de",
+    "83fbf204730b4f0900c40f5ef10a71edf929319e",
+    "b028730f2476139d657ff4e329ff5c9a6f9781f7",
+)
 LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?[^)\n]*\)|^\s*\[[^\]\n]+\]:\s*<?([^\s>]+)")
 # A file named in a comment or in backticks.
 NAMED = re.compile(r"(?<![\w/.-])((?:docs|tools|functions|xtask|zeta|zeta-exec|zeta-lex|zeta-parse)/[\w./-]*\.(?:md|py|sh|rs|toml|list|tsv|txt))(?![\w*{/])")

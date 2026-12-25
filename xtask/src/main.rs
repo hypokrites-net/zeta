@@ -2,6 +2,7 @@ mod execution;
 mod keybench;
 mod operator_bench;
 mod plugins;
+mod recorded;
 mod runner;
 mod terminal;
 #[cfg(unix)]
@@ -59,18 +60,47 @@ enum Oracle {
     PluginBench,
     Keybench,
     Plugins,
-    PluginStartup { compare: bool },
+    PluginStartup {
+        compare: bool,
+    },
     Upstream,
     Cases(PathBuf),
     Exec(Option<PathBuf>),
     ExecCorpus,
     Notices,
-    Suites { compare: bool, names: Vec<String> },
-    Terminals { compare: bool },
+    Suites {
+        compare: bool,
+        names: Vec<String>,
+    },
+    /// The suites against the table of their recorded results, or another table.
+    Recorded {
+        names: Vec<String>,
+        table: Option<PathBuf>,
+    },
+    Terminals {
+        compare: bool,
+    },
 }
 
 impl Oracle {
     fn from_args(args: &[OsString]) -> io::Result<Self> {
+        if let [cmd, rest @ ..] = args
+            && cmd == "exec-corpus"
+            && let Some(at) = rest.iter().position(|arg| arg == "--recorded")
+        {
+            // Before the flag the suites, all without them. After it another table.
+            let names = match &rest[..at] {
+                [] => terminal::names("all".as_ref())?,
+                [flag, names] if flag == "--suites" => terminal::names(names)?,
+                _ => return Err(usage()),
+            };
+            let table = match &rest[at + 1..] {
+                [] => None,
+                [table] => Some(table.into()),
+                _ => return Err(usage()),
+            };
+            return Ok(Self::Recorded { names, table });
+        }
         match args {
             [cmd, flag, names] if cmd == "exec-corpus" && flag == "--suites" => Ok(Self::Suites {
                 compare: false,
@@ -112,15 +142,19 @@ impl Oracle {
             [cmd, flag, path] if cmd == "oracle" && flag == "--cases" => {
                 Ok(Self::Cases(path.into()))
             }
-            _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {notices | bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | terminals [--oracle] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
-            )),
+            _ => Err(usage()),
         }
     }
     fn agrees(&self, a: &Output, b: &Output) -> bool {
         a.status == b.status
             && (matches!(self, Self::Cases(_)) || (a.stderr == b.stderr && a.stdout == b.stdout))
     }
+}
+
+fn usage() -> io::Error {
+    io::Error::other(
+        "usage: cargo run -p xtask -- {notices | bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | terminals [--oracle] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,... | exec-corpus [--suites SUITE,...] --recorded [TABLE]}",
+    )
 }
 
 fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
@@ -174,6 +208,15 @@ fn terminals(_: bool) -> io::Result<bool> {
 fn oracle(mode: Oracle) -> io::Result<bool> {
     let chunks = match &mode {
         Oracle::Suites { compare, names } => return terminal::run(*compare, names),
+        Oracle::Recorded { names, table } => {
+            return match table {
+                Some(table) => recorded::run(names, table, &table.to_string_lossy()),
+                None => {
+                    let table = xtask::workspace_root().join(recorded::TABLE);
+                    recorded::run(names, &table, recorded::TABLE)
+                }
+            };
+        }
         Oracle::Terminals { compare } => return terminals(*compare),
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
@@ -310,6 +353,74 @@ mod tests {
                 s.to_string_lossy()
                     .contains(r#"HOME="$PWD" ZDOTDIR="$PWD""#)
             }));
+        }
+    }
+
+    #[test]
+    fn recorded_results_are_a_flag_of_the_suites() {
+        let args = |words: &[&str]| -> Vec<OsString> { words.iter().map(Into::into).collect() };
+        let parse = |words: &[&str]| Oracle::from_args(&args(words));
+        let names = vec!["A01grammar".to_owned(), "B01cd".to_owned()];
+        assert_eq!(
+            parse(&["exec-corpus", "--suites", "A01grammar,B01cd", "--recorded"]).unwrap(),
+            Oracle::Recorded {
+                names: names.clone(),
+                table: None
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "exec-corpus",
+                "--suites",
+                "A01grammar,B01cd",
+                "--recorded",
+                "a table"
+            ])
+            .unwrap(),
+            Oracle::Recorded {
+                names: names.clone(),
+                table: Some("a table".into())
+            }
+        );
+        // Without the flag the suites run as before.
+        assert_eq!(
+            parse(&["exec-corpus", "--suites", "A01grammar,B01cd"]).unwrap(),
+            Oracle::Suites {
+                compare: false,
+                names
+            }
+        );
+        assert_eq!(parse(&["exec-corpus"]).unwrap(), Oracle::ExecCorpus);
+        for wrong in [
+            &["exec-corpus", "--recorded", "a table", "more"][..],
+            &["exec-corpus", "--suites", "--recorded"],
+            &["exec-corpus", "--cases", "A01grammar", "--recorded"],
+            &["exec-corpus", "--suites", "../A01grammar", "--recorded"],
+            &["oracle", "--exec", "--suites", "A01grammar", "--recorded"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+        // All suites need the folder of zsh's tests, as `--suites all` does.
+        if let Some(dir) = xtask::or_skip(
+            "recorded_results_are_a_flag_of_the_suites",
+            xtask::test_dir(),
+        ) {
+            let all = terminal::names("all".as_ref()).unwrap();
+            assert!(dir.join(format!("{}.ztst", all[0])).is_file());
+            assert_eq!(
+                parse(&["exec-corpus", "--recorded"]).unwrap(),
+                Oracle::Recorded {
+                    names: all.clone(),
+                    table: None
+                }
+            );
+            assert_eq!(
+                parse(&["exec-corpus", "--recorded", "a table"]).unwrap(),
+                Oracle::Recorded {
+                    names: all,
+                    table: Some("a table".into())
+                }
+            );
         }
     }
 

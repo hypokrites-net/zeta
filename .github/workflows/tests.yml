@@ -1,33 +1,103 @@
 name: Build and tests
-on: [push, pull_request]
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
 permissions:
   contents: read
+# A new push ends the run of the push before it on the same branch or pull request.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+# One shell on both systems. On Windows it is the one of Git for Windows, whose
+# rm, sed, grep and the like zsh's suites call.
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  native:
+  lint:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
-      ZETA_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
+      # A named Rust, not the newest: every release brings new lints, and with
+      # warnings denied they would fail this job without a change in the
+      # repository. Raise the version together with what its lints ask for.
+      LINT_RUST: 1.99.1
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install "$LINT_RUST" --profile minimal --component rustfmt --component clippy --no-self-update
+      - run: cargo "+$LINT_RUST" fmt --all --check
+      - run: cargo "+$LINT_RUST" clippy --workspace --all-targets --locked -- -D warnings
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      ZETA_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
+      # How long one suite of zsh may take. They run side by side, as many as
+      # the machine has processors.
+      ZETA_SUITE_TIMEOUT_SECS: 600
+    steps:
+      # The workspace of a Windows job is on D:, where other accounts may add
+      # files to every folder. zeta rightly takes no shell functions from a
+      # tree that others can change, and says so on the error stream, where
+      # tests of an interactive shell then find a line too many. Before
+      # anything is checked out, the workspace and the two folders above it
+      # get a list of their own: this account, the administrators, the system.
+      - if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: cmd
+        run: |
+          for %%d in ("%GITHUB_WORKSPACE%\..\.." "%GITHUB_WORKSPACE%\.." "%GITHUB_WORKSPACE%") do icacls "%%~fd" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" || exit /b 1
+      - uses: actions/checkout@v4
+      # zsh's tests keep their line ends. Git for Windows would write CRLF.
+      - run: git config --global core.autocrlf false
+      # The commit that docs/TESTING.md names. xtask/tests/suites.tsv has its suites.
       - uses: actions/checkout@v4
         with:
           repository: zsh-users/zsh
-          ref: a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
+          ref: 83fbf204730b4f0900c40f5ef10a71edf929319e
           path: upstream
-      # The Windows workspace is on D:, where BUILTIN\Users may add files to
-      # every folder; fpath discovery (compaudit's rule) rightly refuses such
-      # a tree, so name the fixture's function folders explicitly there.
+      # Tests that pass their environment on get the function folders of zsh's
+      # tree by name on Windows, should zeta refuse that tree all the same.
       - if: runner.os == 'Windows'
-        shell: bash
         run: |
           r="$GITHUB_WORKSPACE/upstream"
           echo "ZETA_FPATH=$r/Functions/Misc;$r/Functions/VCS_Info;$r/Functions/VCS_Info/Backends;$r/Completion;$r/Completion/Base/Core;$r/Completion/Base/Utility" >> "$GITHUB_ENV"
-      - run: cargo fmt --all --check
+      # The steps share one build folder. Only `exec-corpus --recorded` builds
+      # zeta once more: as it is given out, without what the test tools add.
       - run: cargo build --workspace --locked
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo run --locked -p xtask -- exec-corpus
+      # On Linux the completion and job suites run in a zsh that drives zeta in
+      # a terminal. That zsh needs named references, which no release has, so
+      # it is built from the same commit. It comes after the tests, which must
+      # not find ZETA_ORACLE_ZSH.
+      - if: runner.os == 'Linux'
+        working-directory: upstream
+        run: |
+          dpkg -s libncurses-dev >/dev/null 2>&1 ||
+            { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libncurses-dev; }
+          ./Util/preconfig
+          ./configure --quiet
+          make -j4 >/dev/null
+          make MODDIR="$PWD/Test/Modules" install.modules >/dev/null
+          echo "ZETA_ORACLE_ZSH=$PWD/Src/zsh" >> "$GITHUB_ENV"
+      # Selected cases of zsh's suites, then all suites against their recorded
+      # results. Cases of W01history write to the terminal that the shell
+      # belongs to. A job on Linux has none, so `script` gives it one.
+      - if: runner.os == 'Linux'
+        run: |
+          script -q -e -c 'cargo run --locked -p xtask -- exec-corpus' /dev/null
+          script -q -e -c 'cargo run --locked -p xtask -- exec-corpus --recorded' /dev/null
+      - if: runner.os == 'Windows'
+        run: |
+          cargo run --locked -p xtask -- exec-corpus
+          cargo run --locked -p xtask -- exec-corpus --recorded
