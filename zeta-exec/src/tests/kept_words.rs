@@ -159,6 +159,26 @@ fn a_part_of_a_path_and_a_quoted_value_are_those_of_zsh() {
     run("parts");
 }
 
+/// On Windows a backslash parts a path too. zsh does not run there, so the
+/// short way is held against the long one, which a nested expansion takes.
+#[cfg(windows)]
+#[test]
+fn the_short_way_parts_a_windows_path_as_the_long_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r"x='C:\a\b.c'; print -r -- ${x:t} ${x:h} ${x:r} ${x:e}";
+    let run = |script: &str| {
+        let before = own::LONG_WAYS.get();
+        let answer = command_string(script, dir.path());
+        (answer, own::LONG_WAYS.get() - before)
+    };
+    let (short, short_ways) = run(script);
+    let (long, long_ways) = run(&script.replace("${x:", "${${x}:"));
+    assert_eq!(short, long);
+    assert_eq!(short.0, 0);
+    assert!(!short.1.contains('\\'), "{short:?}");
+    assert!(short_ways < long_ways, "{short_ways} {long_ways}");
+}
+
 #[test]
 fn more_passes_expand_no_parameter_the_long_way() {
     let counts = run("parts passes");
