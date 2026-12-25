@@ -102,12 +102,14 @@ fn a_kept_pattern_does_not_answer_for_another_value() {
     kept_and_right("value");
 }
 
-/// A word with a parameter, a word that is the text of its own value, and
-/// a class that the shell fills from IFS or WORDCHARS.
+/// A word with a parameter, a word that is the text of its own value, a
+/// class that the shell fills from IFS or WORDCHARS, and the words that
+/// name a directory or a command in zsh: with a tilde, or with a `=` where
+/// the word or one of its alternatives begins.
 #[test]
 fn a_word_that_depends_on_a_parameter_is_read_on_every_pass() {
     let counts = run("parameter");
-    assert_eq!(counts.len(), 3);
+    assert_eq!(counts.len(), 5);
     for counts in &counts {
         assert_eq!(counts.kept, 0, "{counts:?}");
     }

@@ -43,7 +43,13 @@
 ### x='cafe.gz'; for l in C.UTF-8 C C.UTF-8 POSIX; do LC_ALL=$l; for i in 1 2 3; do case $x in (caf?.(c|gz)) print -n 1;; (*) print -n 0;; esac; [[ $x = c[a-c]f?.gz ]] && print -n 1 || print -n 0; [[ $x = (c|d)[[:alpha:]]??.gz ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
 = 0
 1|111111111 111111111 111111111 111111111 
+### x='café'; for l in C.UTF-8 C C.UTF-8; do LC_CTYPE=$l; for i in 1 2 3; do [[ $x = caf? ]] && print -n 1 || print -n 0; [[ $x = (caf??|b) ]] && print -n 1 || print -n 0; [[ $x = (c|d)af* ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+= 0
+1|101101101 101101101 101101101 
 # value
+### for x in a=b a= '=b' ab --x=1 -x; do for i in 1 2 3; do [[ $x = a=* ]] && print -n 1 || print -n 0; [[ $x = *=b ]] && print -n 1 || print -n 0; case $x in (*=*) print -n 1;; (--*=*|-?) print -n 2;; esac; done; print -n ' '; done; print
+= 0
+1|111111111 101101101 011011011 000000 001001001 002002002 
 ### for x in a.gz b.c d.txt a.gz .gz '' x.gzz 'a b.c' -x; do case $x in (-*) print -n m;; (*.c|*.h) print -n c;; (*.(tar|gz)) print -n z;; (*) print -n o;; esac; [[ $x = *.(c|gz) ]] && print -n 1 || print -n 0; [[ $x != *.(c|gz) ]] && print -n 1 || print -n 0; done; print
 = 0
 1|z10c10o01z10z10o01o01c10m01
@@ -63,6 +69,12 @@
 ### IFS=x; for i in 1 2 3 4 5 6; do [[ x = [[:IFS:]] ]] && print -n 1 || print -n 0; [[ y = [[:IFS:]] ]] && print -n 1 || print -n 0; case y in ([[:IFS:]]|[[:IFSSPACE:]]) print -n 1;; ([[:WORD:]]) print -n 2;; esac; (( i == 3 )) && IFS=y WORDCHARS=; done; print
 = 0
 1|102102102011011011
+### setopt nonomatch; for i in 1 2 3 4 5 6; do [[ /tmp = ~nosuch ]] && print -n y || print -n n; [[ '~nosuch' = ~nosuch ]] && print -n y || print -n n; case '~no' in (~nosuch|~no*) print -n y;; esac; [[ a~b = a~* ]] && print -n y || print -n n; done; print
+= 0
+1|nyyynyyynyyynyyynyyynyyy
+### unsetopt equals; for i in 1 2 3 4 5 6; do [[ /bin/ls = =ls ]] && print -n y || print -n n; [[ '=ls' = =ls ]] && print -n y || print -n n; case '=lx' in (=ls|=l?) print -n y;; esac; case '=lx' in (a|=l?) print -n y;; esac; done; print
+= 0
+1|nyyynyyynyyynyyynyyynyyy
 # trace
 ### x=a.gz; for i in 1 2 3; do case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]; done; set -x; case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]
 = 0

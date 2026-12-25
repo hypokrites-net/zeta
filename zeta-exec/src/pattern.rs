@@ -409,7 +409,13 @@ impl Walk {
                     loop {
                         // Only where the next character stands can it go on.
                         if let Some(Part::Byte(b)) = after.first() {
-                            match input[from..].iter().position(|c| c == b) {
+                            let ahead = &input[from..];
+                            let skipped = ahead.iter().position(|c| c == b);
+                            // The bytes it passes are steps too: a star
+                            // behind a star or a group passes them from
+                            // each place anew.
+                            *steps = steps.checked_sub(skipped.unwrap_or(ahead.len()))?;
+                            match skipped {
                                 Some(skipped) => from += skipped,
                                 None => return Some(false),
                             }
@@ -1533,12 +1539,16 @@ pub(super) fn plain(source: &[u8]) -> bool {
 }
 
 /// A word that is its own pattern: nothing in it is expanded or quoted, and
-/// no option gives one of its characters another spelling.
+/// no option gives one of its characters another spelling. A tilde, and a
+/// `=` where a word or an alternative begins, name a directory or a command
+/// in zsh, which change while the word stays: such a word is read each time.
 fn fixed_word(raw: &str) -> bool {
+    let raw = raw.as_bytes();
     !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_./-*?[]()|^#~<>:@+!,=%".contains(&b))
+        && raw.iter().enumerate().all(|(at, b)| match b {
+            b'=' => at > 0 && !b"(|".contains(&raw[at - 1]),
+            b => b.is_ascii_alphanumeric() || b"_./-*?[]()|^#<>:@+!,%".contains(b),
+        })
 }
 
 /// How many words keep their patterns from one pass to the next. Two of them
@@ -1733,8 +1743,9 @@ impl Shell<'_> {
                 },
                 None => Word::Seen(hash),
             };
-            // A new word takes the place that has been of no use for longer:
-            // a free one first, and never that of a word the loop is at.
+            // A new word takes the place that has been of no use for longer,
+            // a free one first. Three words of one loop that share a place
+            // drive each other out and are read on each pass, as all were.
             let older = usize::from(two[1].used.get() < two[0].used.get());
             two[known.unwrap_or(older)] = WordSlot {
                 used: std::cell::Cell::new(now),
@@ -2110,6 +2121,15 @@ mod tests {
         let long = [b"/".repeat(4000), b".gz".to_vec()].concat();
         assert_eq!(pattern("*.(c|gz)").matches_line(&long, false), Some(true));
         assert_eq!(pattern("(-*|+*)").matches_line(&long, false), Some(false));
+        // A star behind a group looks for its letter from every place anew,
+        // and the bytes it passes count as steps.
+        let again = pattern("*(a|b)*z");
+        assert!(matches!(again.quick(), Quick::Walk(_)));
+        let long = [b'a'; 4000];
+        assert_eq!(again.matches_line(&long, false), None);
+        assert!(!again.matches(&long));
+        let found = [&long[..], b"z"].concat();
+        assert_eq!(again.matches_line(&found, false), Some(true));
         // A pattern of more parts than a walk holds is the tree's.
         let wide = format!("({})", "a".repeat(Walk::PARTS));
         assert!(matches!(pattern(&wide).quick(), Quick::Tree));
