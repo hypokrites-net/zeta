@@ -344,9 +344,11 @@ pub(super) fn run(suites: &[String], table: &Path, shown: &str) -> io::Result<bo
     let mut names: Vec<&str> = vec![];
     for suite in suites {
         if !has_suite(suite) {
+            // Without the mark that Windows puts before a resolved path.
+            let folder = dir.to_string_lossy();
             return Err(io::Error::other(format!(
                 "no suite {suite} in {}",
-                dir.display()
+                folder.trim_start_matches(r"\\?\")
             )));
         }
         if !names.contains(&suite.as_str()) {
