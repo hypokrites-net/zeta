@@ -17,7 +17,12 @@ The branch `main` holds the current release, `dev` the work on the next one. Sta
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo run --locked -p xtask -- exec-corpus
+cargo run --locked -p xtask -- exec-corpus --recorded
 ```
+
+GitHub runs these five for each push and pull request. The last two run zsh's own tests, which
+[docs/TESTING.md](docs/TESTING.md) says how to get.
 
 - Each change of behaviour has a test that fails without it. Take the expected answer from zsh 5.9.3, not from zeta.
 - No code may look for a test: no name of a test, no special case that only a test meets.
