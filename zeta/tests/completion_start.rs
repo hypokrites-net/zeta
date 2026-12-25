@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 mod common;
 
 /// Type at a terminal, each keys when the text before them has appeared, and
