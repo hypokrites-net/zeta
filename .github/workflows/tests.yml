@@ -77,12 +77,13 @@ jobs:
       # The steps share one build folder. Only `exec-corpus --recorded` builds
       # zeta once more: as it is given out, without what the test tools add.
       - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
+      # All of them, also after one has failed: a run then names everything at once.
+      - run: cargo test --workspace --locked --no-fail-fast
       # On Linux the completion and job suites run in a zsh that drives zeta in
       # a terminal. That zsh needs named references, which no release has, so
       # it is built from the same commit. It comes after the tests, which must
       # not find ZETA_ORACLE_ZSH.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && !cancelled()
         working-directory: upstream
         run: |
           dpkg -s libncurses-dev >/dev/null 2>&1 ||
@@ -95,11 +96,11 @@ jobs:
       # Selected cases of zsh's suites, then all suites against their recorded
       # results. Cases of W01history write to the terminal that the shell
       # belongs to. A job on Linux has none, so `script` gives it one.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && !cancelled()
         run: |
           script -q -e -c 'cargo run --locked -p xtask -- exec-corpus' /dev/null
           script -q -e -c 'cargo run --locked -p xtask -- exec-corpus --recorded' /dev/null
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && !cancelled()
         run: |
           cargo run --locked -p xtask -- exec-corpus
           cargo run --locked -p xtask -- exec-corpus --recorded
