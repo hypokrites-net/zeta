@@ -168,6 +168,7 @@ fn trusted_dir(path: &Path) -> bool {
 fn directory_trust(path: &Path, ancestor: bool) -> bool {
     distrust(path, ancestor).is_none()
 }
+const CHANGED: &str = "can be changed by other accounts";
 /// Why a folder is not trusted. Of a folder above, only what could replace
 /// the one below counts.
 fn distrust(path: &Path, ancestor: bool) -> Option<&'static str> {
@@ -194,19 +195,26 @@ fn distrust(path: &Path, ancestor: bool) -> Option<&'static str> {
     match access {
         Err(_) => Some("cannot be looked at"),
         Ok((owner, ..)) if !trusted_owner(owner) => Some("belongs to another account"),
-        Ok((owner, _, mode)) => {
-            (!trusted(owner, mode)).then_some("can be changed by other accounts")
-        }
+        Ok((owner, _, mode)) => (!trusted(owner, mode)).then_some(CHANGED),
     }
 }
 /// Why the functions in `folder` are not used, though they are there.
 fn refusal(folder: &Path) -> Option<Refused> {
     let mut places = folder.ancestors();
+    let reason = |dir: &Path, ancestor| {
+        let why = distrust(dir, ancestor)?;
+        #[cfg(windows)]
+        if why == CHANGED
+            && let Some(name) = super::platform::changed_by(dir, ancestor)
+        {
+            return Some(format!("{} can be changed by {name}", dir.display()));
+        }
+        Some(format!("{} {why}", dir.display()))
+    };
     let reason = places
         .next()
-        .and_then(|dir| Some((dir, distrust(dir, false)?)))
-        .or_else(|| places.find_map(|dir| Some((dir, distrust(dir, true)?))))
-        .map(|(dir, why)| format!("{} {why}", dir.display()))
+        .and_then(|dir| reason(dir, false))
+        .or_else(|| places.find_map(|dir| reason(dir, true)))
         .or_else(|| {
             let file = folder.join(MARK);
             let refused = matches!(checked_file(&file), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
@@ -835,6 +843,90 @@ pub(crate) mod tests {
             assert!(!directory_trust(&dir, true), "{right}");
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn what_apps_in_a_container_may_do_gives_no_account_a_right() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut made = 0;
+        let mut folder = |grants: &str| {
+            made += 1;
+            let dir = tmp.path().join(made.to_string());
+            crate::platform::fixture_directory_acl(&dir, grants);
+            fs::write(dir.join(MARK), []).unwrap();
+            (
+                trusted_dir(&dir),
+                directory_trust(&dir, true),
+                checked_file(&dir.join(MARK)).is_ok(),
+            )
+        };
+        let apps = [
+            // A capability as a Store app leaves it on AppData, and one by name.
+            "S-1-15-3-3557520199-3666692283-3112367039-3524159787-2791857073-3163583606-3692855932",
+            "S-1-15-3-1024-1-2-3-4-5-6-7-8",
+            // A package, all packages and all restricted ones.
+            "S-1-15-2-1-2-3-4-5-6-7",
+            "S-1-15-2-1",
+            "S-1-15-2-2",
+        ];
+        for app in apps {
+            let app = format!("(A;;FA;;;{app})(A;OICIIO;GA;;;{app})");
+            assert_eq!(folder(&app), (true, true, true), "{app}");
+            // Everyone, users, signed-in users and another account beside it,
+            // and other numbers that look much like those of apps.
+            for other in [
+                "WD",
+                "BU",
+                "AU",
+                "S-1-5-21-1-2-3-1001",
+                "S-1-15-4-1",
+                "S-1-15-2",
+                "S-1-5-15-2-1",
+            ] {
+                let other = format!("(A;OICI;FA;;;{other})");
+                for grants in [format!("{app}{other}"), format!("{other}{app}")] {
+                    assert_eq!(folder(&grants), (false, false, false), "{grants}");
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_folder_is_told_with_the_account_that_can_change_it() {
+        let tmp = trusted_tempdir();
+        let reason = |name: &str, grants: &str| {
+            let dir = tmp.path().join(name);
+            crate::platform::fixture_directory_acl(&dir, grants);
+            fs::write(dir.join(MARK), []).unwrap();
+            let below = dir.join("below");
+            fs::create_dir(&below).unwrap();
+            fs::write(below.join(MARK), []).unwrap();
+            (dir.display().to_string(), refusal(&dir), refusal(&below))
+        };
+        // An account that is gone has no name any more. The app is no reason.
+        let gone = "S-1-5-21-1-2-3-1001";
+        let (dir, own, _) = reason(
+            "gone",
+            &format!("(A;;FA;;;S-1-15-2-1)(A;;FR;;;WD)(A;;FW;;;{gone})(A;;FW;;;WD)"),
+        );
+        assert_eq!(
+            own.unwrap().reason,
+            format!("{dir} can be changed by {gone}")
+        );
+        // The rights of a folder above count for the one below.
+        let (dir, _, below) = reason("above", &format!("(A;;0x40;;;{gone})"));
+        assert_eq!(
+            below.unwrap().reason,
+            format!("{dir} can be changed by {gone}")
+        );
+        // Windows has the name of this one in its own language.
+        let (dir, own, _) = reason("users", "(A;;FW;;;BU)");
+        let told = own.unwrap().reason;
+        let name = told
+            .strip_prefix(&format!("{dir} can be changed by "))
+            .unwrap();
+        assert!(name.contains('\\') && !name.contains("S-1-"), "{told}");
+        assert_eq!(reason("fine", "(A;OICI;FR;;;WD)").1, None);
+    }
     #[test]
     fn the_library_of_this_version_comes_before_a_higher_one() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1050,6 +1142,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// The reason to refuse a folder of `make_untrusted`. Windows has the name
+    /// of Everyone in its own language.
+    fn changed() -> String {
+        #[cfg(windows)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("open");
+            crate::platform::fixture_directory(&dir, "FW");
+            let name = crate::platform::changed_by(&dir, false).unwrap();
+            format!("can be changed by {name}")
+        }
+        #[cfg(unix)]
+        CHANGED.into()
+    }
+
     #[test]
     fn a_folder_that_others_may_change_is_named_with_the_reason() {
         let tmp = trusted_tempdir();
@@ -1063,10 +1170,7 @@ pub(crate) mod tests {
         let (found, refused) = search(Some(&exe), None, None, None);
         let refused = refused.unwrap();
         assert_eq!((found.len(), &refused.folder), (0, &own));
-        assert_eq!(
-            refused.reason,
-            format!("{} can be changed by other accounts", own.display())
-        );
+        assert_eq!(refused.reason, format!("{} {}", own.display(), changed()));
         // A folder above it counts as well, and the reason names that one.
         let inner = own.join("zeta");
         fs::create_dir_all(inner.join("functions")).unwrap();
@@ -1079,7 +1183,7 @@ pub(crate) mod tests {
         let (_, refused) = search(Some(&inner.join("zeta")), None, None, None);
         let refused = refused.unwrap();
         assert_eq!(refused.folder, inner.join("functions"));
-        assert!(refused.reason.ends_with("can be changed by other accounts"));
+        assert!(refused.reason.ends_with(&changed()));
         #[cfg(unix)]
         assert!(refused.reason.starts_with(&format!("{} ", own.display())));
         // The same for the library of an installation.
@@ -1118,9 +1222,9 @@ pub(crate) mod tests {
             assert_eq!(
                 fs::read_to_string(&err).unwrap(),
                 format!(
-                    "zeta: the functions in {0} are not used: \
-                     {0} can be changed by other accounts\n",
-                    misc.display()
+                    "zeta: the functions in {0} are not used: {0} {1}\n",
+                    misc.display(),
+                    changed()
                 )
             );
         }

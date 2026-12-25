@@ -214,7 +214,9 @@ pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTermin
     Ok(current_terminal_modes().map(|_| ShellTerminal))
 }
 #[cfg(windows)]
-pub(crate) use windows::{ancestor_access, check_handle_access, handle_access, handle_owned};
+pub(crate) use windows::{
+    ancestor_access, changed_by, check_handle_access, handle_access, handle_owned,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     check_history_replacement, create_private_history, private_history, same_history_file,

@@ -751,23 +751,46 @@ pub(crate) fn ancestor_access(path: &Path) -> io::Result<(u32, u32, u32)> {
     path_access(path, false, true)
 }
 
+/// The name of the first other account that can change `path`, for a message.
+pub(crate) fn changed_by(path: &Path, ancestor: bool) -> Option<String> {
+    let mut name = None;
+    let file = open_for_rights(path, false).ok()?;
+    judge(&file, writes(ancestor), 1, |sid| {
+        // SAFETY: the SID is valid during this call.
+        let found = || unsafe {
+            named_group(sid)
+                .map(|(name, _)| name)
+                .or_else(|| sid_string(sid).ok())
+        };
+        name = name.take().or_else(found);
+    })
+    .ok()?;
+    name
+}
+
 fn path_access(path: &Path, follow: bool, ancestor: bool) -> io::Result<(u32, u32, u32)> {
+    access(&open_for_rights(path, follow)?, ancestor)
+}
+fn open_for_rights(path: &Path, follow: bool) -> io::Result<File> {
     let flags = FILE_FLAG_BACKUP_SEMANTICS
         | if follow {
             0
         } else {
             FILE_FLAG_OPEN_REPARSE_POINT
         };
-    let file = File::options()
+    File::options()
         .access_mode(READ_CONTROL)
         .custom_flags(flags)
-        .open(path)?;
-    access(&file, ancestor)
+        .open(path)
 }
 pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
     access(file, false)
 }
 fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
+    rights(file, writes(ancestor), 1)
+}
+/// The rights to change a file or a folder, or what a folder `ancestor` holds.
+fn writes(ancestor: bool) -> u32 {
     // FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY share their bits with file
     // write and append. Creating siblings cannot replace an existing child.
     let mut writes = FILE_WRITE_EA
@@ -781,7 +804,7 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
     if !ancestor {
         writes |= FILE_WRITE_DATA | FILE_APPEND_DATA;
     }
-    rights(file, writes, 1)
+    writes
 }
 /// Owner, group and DACL of an open file. GetSecurityInfo takes twice as long,
 /// and calls of several threads wait for each other in it.
@@ -810,10 +833,42 @@ fn security_descriptor(file: &File) -> io::Result<Vec<u64>> {
     }
 }
 
+/// Whether `sid` names an app package (S-1-15-2-...) or a capability of apps
+/// (S-1-15-3-...). Programs that run in an app container have these beside
+/// their user, and an entry that allows them something gives no account a
+/// right. Outside of a container it counts for nobody. Inside, Windows gives
+/// only what the entries for the user and their groups allow as well, and those
+/// are judged by themselves. That holds too for all packages (S-1-15-2-1) and
+/// for all restricted ones (S-1-15-2-2).
+///
+/// SAFETY: sid points to a valid SID for the duration of the call.
+unsafe fn of_app_container(sid: PSID) -> bool {
+    const SECURITY_APP_PACKAGE_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 15];
+    const SECURITY_APP_PACKAGE_BASE_RID: u32 = 2;
+    const SECURITY_CAPABILITY_BASE_RID: u32 = 3;
+    unsafe {
+        (*GetSidIdentifierAuthority(sid)).Value == SECURITY_APP_PACKAGE_AUTHORITY
+            && *GetSidSubAuthorityCount(sid) > 1
+            && matches!(
+                *GetSidSubAuthority(sid, 0),
+                SECURITY_APP_PACKAGE_BASE_RID | SECURITY_CAPABILITY_BASE_RID
+            )
+    }
+}
+
 /// The owner class (0 the system or its administrators, 1 this user, 2 anyone
 /// else), the group and the mode. The mode is writable for others when a
 /// class above `trusted` has one of the rights in `writes`.
 fn rights(file: &File, writes: u32, trusted: u32) -> io::Result<(u32, u32, u32)> {
+    judge(file, writes, trusted, |_| {})
+}
+/// `rights`, which shows `other` each account that makes the mode writable.
+fn judge(
+    file: &File,
+    writes: u32,
+    trusted: u32,
+    mut other: impl FnMut(PSID),
+) -> io::Result<(u32, u32, u32)> {
     let token = user_token()?;
     let mut descriptor = security_descriptor(file)?;
     let descriptor = descriptor.as_mut_ptr().cast();
@@ -878,8 +933,10 @@ fn rights(file: &File, writes: u32, trusted: u32) -> io::Result<(u32, u32, u32)>
                         if ace.Mask & writes != 0
                             && id(sid) > trusted
                             && IsWellKnownSid(sid, WinCreatorOwnerSid) == 0
+                            && !of_app_container(sid)
                         {
                             mode |= 0o022;
+                            other(sid);
                         }
                     }
                     1 => {} // ACCESS_DENIED_ACE grants nothing

@@ -7,8 +7,8 @@ mod limits;
 pub(crate) use limits::validate_limit;
 mod unix_tools;
 pub(crate) use permissions::{
-    ancestor_access, check_access, check_handle_access, file_access, file_rights, handle_access,
-    handle_owned, id_name, identity, identity_name, owned, user_groups,
+    ancestor_access, changed_by, check_access, check_handle_access, file_access, file_rights,
+    handle_access, handle_owned, id_name, identity, identity_name, owned, user_groups,
 };
 pub(crate) use permissions::{
     check_history_replacement, create_private_history, private_history, same_history_file,
