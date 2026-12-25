@@ -74,6 +74,13 @@
 > ^D
 = bye
 
+# a wrapped builtin on a line with text
+: bindkey -e; zshexit() { note bye }; bound() { zle .delete-char-or-list; note "out $?" }; zle -N delete-char-or-list bound
+> ab^A^D
+= out 0
+> ^F
+= snap delete-char-or-list main () $'b' 0 0
+
 # a widget of another name
 : bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' own
 > ^D

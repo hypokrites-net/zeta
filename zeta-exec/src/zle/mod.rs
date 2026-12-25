@@ -3070,10 +3070,7 @@ fn perform<T: Terminal>(
                 bell(t)?;
                 return Ok(true);
             }
-        } else if e.keys.last() == Some(&4)
-            && e.operator.is_none()
-            && searched.is_none()
-        {
+        } else if e.keys.last() == Some(&4) && e.operator.is_none() && searched.is_none() {
             // It ends the line whatever it is bound to, also as the last of
             // several keys, but not when an operator or a search reads it.
             e.result = Outcome::Eof;
