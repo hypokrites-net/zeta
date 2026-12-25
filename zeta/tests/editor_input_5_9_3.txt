@@ -420,13 +420,15 @@
 > ghi^M
 = z ghi
 
-# keys of zle -U and a subshell of a widget
-: bindkey -e; w() { local x; zle -U a; x=$(read -k y; print -r -- "$? $y"); note "$x" }; zle -N w; bindkey '^T' w
+# keys of zle -U and the subshells of a widget
+: bindkey -e; w() { local x; zle -U a; x=$(read -k y; print -r -- "$? $y"); note "$x"; (read -k y; note "$? $y") }; zle -N w; bindkey '^T' w
 > ^T
 > b
 = 0 b
-> c^F
-= snap self-insert main () $'ac' 2 0
+> c
+= 0 c
+> d^F
+= snap self-insert main () $'ad' 2 0
 
 # the end of vared and an abort
 : bindkey -e; b() { note begin }; f() { note "end $BUFFER" }; zle -N b; zle -N f; v() { local x=abc; vared -i b -f f x; note "$? $x" }

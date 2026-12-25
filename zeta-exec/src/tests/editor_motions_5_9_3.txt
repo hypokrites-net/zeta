@@ -853,3 +853,10 @@
 = $'ab\033cdxe\033fgh'|5|vi-find-next-char
 = $'ab\033cdxe\033fgh'|0|vi-find-next-char
 = $'ab\033cdxe\033fgh'|0|vi-replace-chars
+
+# a hook in the middle of a command
+: bindkey -e; f() { return $1 }; for w i in history-line-set 8 keymap-select 7; do functions[zle-$w]="f 1 | f $i"; zle -N zle-$w; done; k() { f 3; note "$((HISTNO=1)) $?"; f 4 | f 5; note "${HISTNO::=2} $? $pipestatus"; f 6 | f 2; HISTNO=3; note "$? $pipestatus" }; zle -N k; bindkey '^O' k
+> ^O
+= 1 3
+= 2 5 4 5
+= 0 6 2
