@@ -824,6 +824,29 @@ mod tests {
         assert_eq!(bytes, b"handed\n");
     }
 
+    // A file goes to the worker in the place of its input. Another terminal does
+    // not: without job control the request must not read it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standby_takes_another_input_unless_it_is_a_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.worker = Some("simulated".into());
+        sh.owns_process = true;
+        let fds = Descriptors::new();
+        let (standby, _launch) = sh.plan_standby(&fds).unwrap();
+        assert!(standby.matches_fds(&fds));
+        assert!(standby.matches_fds(&with_input(fds.clone())));
+        let mut options = File::options();
+        let terminal = options.read(true).write(true).open("/dev/ptmx").unwrap();
+        let terminal = Some(Arc::new(terminal));
+        assert!(!standby.matches_fds(&Descriptors::from([(0, terminal)])));
+        let errors = with_input(fds).remove(&0).unwrap();
+        assert!(!standby.matches_fds(&Descriptors::from([(2, errors)])));
+    }
+
     // On Linux an editor request runs on a ready standby worker instead
     // of forking (a fork makes the rest of the key pay copy-on-write faults).
     // The job's extra descriptor reaches the worker over the control socket.
