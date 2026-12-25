@@ -67,6 +67,10 @@ fn no_file_of_the_current_drive_is_a_system_startup_file() {
         let mut fds = Descriptors::new();
         fds.insert(1, Some(output.clone()));
         let mut session = Interactive::with_io(root.clone(), fds, false).unwrap();
+        // Not the startup files of whoever runs the test.
+        session
+            .submit_with(b"HOME=. ZDOTDIR=.", true, |_| Ok(()))
+            .unwrap();
         session.shell.options.insert_id(opt!("login"));
         session.source_input_startup(etc, true).unwrap();
         session.close_at(etc).unwrap();
