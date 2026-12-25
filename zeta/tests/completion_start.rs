@@ -56,6 +56,13 @@ fn typed(home: &Path, rc: &str, steps: &[(&str, &str)]) -> String {
                     }
                     if Instant::now() >= deadline {
                         let error = format!("no {text:?} in {:?}", &shown[seen..]);
+                        drop(shown);
+                        // Whatever the start file still asks gets an answer,
+                        // so that the shell comes to its prompt and can end.
+                        for _ in 0..20 {
+                            let _ = io::Write::write_all(input, b"\r");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
                         return Err(io::Error::other(error));
                     }
                     drop(shown);
