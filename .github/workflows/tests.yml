@@ -3,6 +3,8 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  # By hand, from the Actions page or with `gh workflow run`.
+  workflow_dispatch:
 permissions:
   contents: read
 # A new push ends the run of the push before it on the same branch or pull request.
