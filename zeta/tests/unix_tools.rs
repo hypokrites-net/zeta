@@ -107,16 +107,16 @@ fn scripts_and_the_switch_keep_the_path() {
 
 /// What the terminal shows of an interactive shell in which `lines` are typed.
 fn typed(home: &Path, path: &OsStr, switch: Option<&str>, lines: &str) -> String {
-    let home = Some(home.as_os_str());
+    let folder = Some(home.as_os_str());
     let screen = zeta_exec::drive_pty_with_args(
         OsStr::new(ZETA),
         &[OsStr::new("-if"), OsStr::new("+Z")],
-        Path::new(home.unwrap()),
+        home,
         &[
-            ("HOME", home),
-            ("USERPROFILE", home),
-            ("LOCALAPPDATA", home),
-            ("LIMINAL_IPC_DIR", home),
+            ("HOME", folder),
+            ("USERPROFILE", folder),
+            ("LOCALAPPDATA", folder),
+            ("LIMINAL_IPC_DIR", folder),
             ("PATH", Some(path)),
             ("ZETA_NO_GIT_TOOLS", switch.map(OsStr::new)),
         ],

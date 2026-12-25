@@ -312,13 +312,16 @@ mod tests {
         let place = tempfile::tempdir().unwrap();
         let root = place.path().join("Git");
         git(&root, WHOLE);
-        // The way to it from the present folder, and from the present drive.
+        // The way to it from the present folder, the same with the letter of
+        // the drive, and the way from the root of the present drive.
         let here = env::current_dir().unwrap();
         let mut relative: PathBuf = here.components().skip(2).map(|_| "..").collect();
         let below: PathBuf = root.components().skip(2).collect();
         relative.push(&below);
+        let mut lettered = here.components().next().unwrap().as_os_str().to_owned();
+        lettered.push(&relative);
         let rooted = Path::new(r"\").join(&below);
-        for entry in [relative, rooted] {
+        for entry in [relative, lettered.into(), rooted] {
             assert!(!entry.is_absolute());
             // There is no such way to another drive.
             let same_drive = here.components().next() == root.components().next();

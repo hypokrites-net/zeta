@@ -887,7 +887,7 @@ pub(crate) mod tests {
                 "S-1-5-21-1-2-3-1001",
                 "S-1-15-4-1",
                 "S-1-15-2",
-                "S-1-5-15-2-1",
+                "S-1-5-2-1",
             ] {
                 let other = format!("(A;OICI;FA;;;{other})");
                 for grants in [format!("{app}{other}"), format!("{other}{app}")] {
@@ -919,8 +919,9 @@ pub(crate) mod tests {
             own.unwrap().reason(),
             format!("{dir} can be changed by {gone}")
         );
-        // The rights of a folder above count for the one below.
-        let (dir, _, below) = reason("above", &format!("(A;;0x40;;;{gone})"));
+        // The rights of a folder above count for the one below, but not that
+        // to add something beside it.
+        let (dir, _, below) = reason("above", &format!("(A;;0x4;;;WD)(A;;0x40;;;{gone})"));
         assert_eq!(
             below.unwrap().reason(),
             format!("{dir} can be changed by {gone}")
