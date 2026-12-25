@@ -7,7 +7,16 @@ impl<'a> Parser<'a> {
         self.expect(Command, "[[")?;
         let expression = self.cond_or()?;
         self.expect(Cond, "]]")?;
+        self.behind = Command;
         Ok(Form::Test(expression))
+    }
+    /// `]]` is no operand, nor is `}`, which zsh takes for the reserved word.
+    fn operand(&self, token: Token<'a>) -> bool {
+        token.kind == Kind::Word && token.raw != "]]" && !self.closing_brace(token)
+    }
+    fn more_operands(&mut self) -> Result<bool> {
+        let next = self.peek(Cond)?;
+        Ok(self.operand(next))
     }
     fn cond_lines(&mut self) -> Result<()> {
         while self.eat(Cond, "\n")? {}
@@ -54,12 +63,21 @@ impl<'a> Parser<'a> {
             return Ok(expr);
         }
         let first = self.pop(Cond)?;
-        if first.kind != Kind::Word || first.raw == "]]" {
+        if first.kind != Kind::Word {
             return Err(self.unexpected(first));
         }
+        if first.raw == "]]" {
+            // zsh takes it for a word and stumbles over the next one.
+            self.cond_lines()?;
+            let next = self.peek(Cond)?;
+            return Err(self.unexpected(next));
+        }
         self.cond_lines()?;
+        if self.closing_brace(first) {
+            return Ok(Condition::Word(first.raw));
+        }
         let op = self.peek(Cond)?;
-        if op.raw == "]]" || (op.kind != Kind::Word && !matches!(op.raw, "<" | ">")) {
+        if !self.operand(op) && !matches!(op.raw, "<" | ">") {
             if first.raw == "-" {
                 return Err(Error::new(first.start, "condition expected: -"));
             }
@@ -72,7 +90,7 @@ impl<'a> Parser<'a> {
         while self.eat(Pattern, "\n")? {}
         let right = self.peek(Pattern)?;
         let comparison = matches!(op.raw, "<" | ">");
-        let operand = right.kind == Kind::Word && right.raw != "]]";
+        let operand = self.operand(right);
         // The lexer of zsh reads no pattern after `<` and `>`.
         if comparison && operand && right.raw.starts_with('(') {
             let raw = &right.raw[..1];
@@ -98,11 +116,12 @@ impl<'a> Parser<'a> {
             self.pop(Pattern)?;
             self.cond_lines()?;
             let next = self.peek(Cond)?;
-            if !comparison
-                && next.kind == Kind::Word
-                && next.raw != "]]"
-                && !first.raw.starts_with('-')
-            {
+            if !comparison && self.operand(next) && !first.raw.starts_with('-') {
+                // At the prompt zsh reads all words before it says so.
+                while self.lex.options.asks && self.more_operands()? {
+                    self.pop(Cond)?;
+                    self.cond_lines()?;
+                }
                 return Err(Error::new(
                     next.start,
                     format!("condition expected: {}", first.raw),
@@ -120,7 +139,7 @@ impl<'a> Parser<'a> {
             let mut arguments = vec![op.raw];
             if operand {
                 arguments.push(right.raw);
-                while self.peek(Cond)?.kind == Kind::Word && self.peek(Cond)?.raw != "]]" {
+                while self.more_operands()? {
                     arguments.push(self.pop(Cond)?.raw);
                 }
             }

@@ -221,6 +221,7 @@ impl Editor {
                     .extend((0..blanks).map(|_| (Vec::new(), 0)));
                 self.line.splice(0..len, &[]);
                 if continuation {
+                    self.prebuffer.clear();
                     self.result = Outcome::Interrupt;
                 }
             }

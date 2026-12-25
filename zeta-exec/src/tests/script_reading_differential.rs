@@ -7,6 +7,7 @@
 
 type Case = (&'static str, i32, &'static str, &'static str);
 
+include!("short_bodies_cases.rs");
 include!("trap_noexec_cases.rs");
 
 /// Where the shell reads the script.
@@ -48,6 +49,7 @@ fn main() {
     let mut total = 0;
     let groups = [
         (FILES, Input::File, ""),
+        (SHORT_BODIES, Input::File, ""),
         (SOURCED, Input::Source, ""),
         (STDIN, Input::Stdin, ""),
         (STRINGS, Input::String, ""),
@@ -927,6 +929,7 @@ mod tests {
     #[test]
     fn script_files() {
         check(FILES, Input::File, "");
+        check(SHORT_BODIES, Input::File, "");
     }
 
     #[test]

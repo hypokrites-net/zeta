@@ -28,6 +28,7 @@ mod script_reading_differential;
 mod size_limits;
 mod small_answers;
 mod special_types;
+mod unfinished_lines_differential;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {

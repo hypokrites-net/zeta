@@ -8,7 +8,7 @@ use ast::*;
 use zeta_lex::{
     Context,
     Context::{Argument, Assignment, Command, Delimiter},
-    Kind, Lexer, Token,
+    Kind, Lexer, Token, Within,
     heredoc::HereDoc,
 };
 pub use zeta_lex::{
@@ -104,7 +104,7 @@ pub struct AliasSpan {
     pub name: String,
 }
 
-const ALIAS_FUNCTION_ERROR: &str = "defining function based on alias";
+pub const ALIAS_FUNCTION_ERROR: &str = "defining function based on alias";
 
 /// Check alias provenance at the grammar's parenthesized function headers, in
 /// the whole input or in its first `event`. Other syntax errors are reported by
@@ -144,6 +144,20 @@ pub struct Event<'a> {
 /// attached to it. Offsets refer to the decoded input.
 pub fn parse_event(source: &str, encoding: SourceEncoding, options: Options) -> Result<Event<'_>> {
     parse_event_with_alias_spans(source, encoding, options, &[])
+}
+
+/// Parse typed lines to their end, which is the end of a line. With the option
+/// `asks` an unfinished command is an error that has the open constructs.
+pub fn parse_lines(source: &str, encoding: SourceEncoding, options: Options) -> Result<Script<'_>> {
+    debug_assert!(!options.asks || source.ends_with('\n'));
+    parse_input(source, encoding, options, |lex| {
+        let mut parser = Parser::new(lex);
+        let list = parser.list_items(&[], ListMode::Lines)?;
+        Ok(Script {
+            list,
+            documents: parser.documents,
+        })
+    })
 }
 
 fn parse_event_with_alias_spans<'a>(
@@ -504,7 +518,10 @@ fn substitution(lex: Lexer<'_>) -> Result<usize> {
 enum ListMode {
     Nested,
     Script,
+    /// Up to the first newline.
     Event,
+    /// Up to the newline that ends the source, without a look past it.
+    Lines,
 }
 
 struct Parser<'a> {
@@ -514,6 +531,9 @@ struct Parser<'a> {
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
     plain_brace: bool,
+    /// How to read the token behind the command that was read last: some of
+    /// them let another command follow at once, as in `if (true) (...)`.
+    behind: Context,
     event_newline: bool,
     documents: Vec<HereDoc>,
     pending: Vec<usize>,
@@ -527,6 +547,7 @@ impl<'a> Parser<'a> {
             last: None,
             in_time: false,
             plain_brace: false,
+            behind: Command,
             event_newline: false,
             documents: vec![],
             pending: vec![],
@@ -553,6 +574,7 @@ impl<'a> Parser<'a> {
         let raw = match near.kind {
             Kind::Newline | Kind::End => "\\n",
             Kind::Arithmetic => &near.raw[2..near.raw.len() - 2],
+            Kind::Array => &near.raw[..near.raw.len() - 2],
             _ => near.raw,
         };
         let offset = if token.kind == Kind::Newline {
@@ -575,8 +597,43 @@ impl<'a> Parser<'a> {
             let mut lex = self.lex;
             lex.next(c)?
         };
+        if t.kind == Kind::Newline && self.lex.options.asks {
+            self.whole_documents(t.end)?;
+        }
         self.cache = Some((c, t));
         Ok(t)
+    }
+    /// zsh reads the here-documents of a line with the newline that ends it.
+    fn whole_documents(&self, mut pos: usize) -> Result<()> {
+        for &i in &self.pending {
+            let mut doc = self.documents[i].clone();
+            pos = doc.read(self.lex.source, pos);
+            if !doc.terminated {
+                return Err(Error::more(pos)).within(if doc.strip_tabs {
+                    "heredocd"
+                } else {
+                    "heredoc"
+                });
+            }
+        }
+        Ok(())
+    }
+    /// Read the construct `name`, which sets `behind`, and look at the token
+    /// behind it. That one can ask for more while zsh still names the construct.
+    fn construct<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let value = read(self).within(name)?;
+        self.look_ahead(self.behind).within(name)?;
+        Ok(value)
+    }
+    fn look_ahead(&mut self, context: Context) -> Result<()> {
+        if self.lex.options.asks {
+            self.peek(context)?;
+        }
+        Ok(())
     }
     fn pop(&mut self, c: Context) -> Result<Token<'a>> {
         let t = self.peek(c)?;
@@ -595,6 +652,7 @@ impl<'a> Parser<'a> {
                         pos: 0,
                         ..self.lex
                     };
+                    body.options.asks = false;
                     body.here_expansions().map_err(|mut err| {
                         err.offset = self.lex.pos;
                         if let Some((offset, _)) = &mut err.context {
@@ -651,14 +709,22 @@ impl<'a> Parser<'a> {
     fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
         self.list_items(stops, ListMode::Nested)
     }
+    /// Whether a newline that was read just now is not the last one to read.
+    fn reads_on(&self, mode: ListMode) -> bool {
+        mode == ListMode::Lines && self.lex.pos < self.lex.source.len()
+    }
     fn list_items(&mut self, stops: &[&str], mode: ListMode) -> Result<List<'a>> {
         let mut list = vec![];
+        let by_line = matches!(mode, ListMode::Event | ListMode::Lines);
         loop {
-            if mode != ListMode::Event {
+            if !by_line {
                 self.separators()?;
             } else {
                 while self.eat(Command, ";")? {}
                 if self.eat(Command, "\n")? {
+                    if self.reads_on(mode) {
+                        continue;
+                    }
                     self.event_newline = true;
                     break;
                 }
@@ -666,7 +732,7 @@ impl<'a> Parser<'a> {
             let t = self.peek(Command)?;
             let syntax = self.keyword(t.syntax());
             if t.kind == Kind::End {
-                if mode == ListMode::Event {
+                if by_line {
                     self.pop(Command)?;
                 }
                 break;
@@ -684,7 +750,7 @@ impl<'a> Parser<'a> {
                             .trim_start()
                             .starts_with('#')
                     {
-                        if mode == ListMode::Event {
+                        if by_line {
                             self.pop(Command)?;
                         }
                         break;
@@ -697,8 +763,8 @@ impl<'a> Parser<'a> {
                             self.separators()?;
                             return Err(self.command_error()?);
                         }
-                        ["}" | "fi" | "done"] => return Err(self.unexpected(next)),
-                        _ => {}
+                        ["then" | "do", ..] => {}
+                        _ => return Err(self.unexpected(next)),
                     }
                 }
                 self.separators()?;
@@ -712,7 +778,7 @@ impl<'a> Parser<'a> {
             };
             list.push(item);
             if !matches!(end, "&" | "&!" | "&|" | ";" | "\n") {
-                if mode == ListMode::Event {
+                if by_line {
                     let next = self.pop(Command)?;
                     if next.kind != Kind::End {
                         return Err(self.unexpected(next));
@@ -721,7 +787,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.pop(Command)?;
-            if mode == ListMode::Event && end == "\n" {
+            if by_line && end == "\n" && !self.reads_on(mode) {
                 self.event_newline = true;
                 break;
             }
@@ -736,20 +802,20 @@ impl<'a> Parser<'a> {
         };
         let mut rest = vec![];
         while matches!(self.peek(Command)?.raw, "&&" | "||") {
-            let op = self.pop(Command)?;
-            self.separators()?;
-            if !self.can_start()? {
-                break;
+            let logic = if self.pop(Command)?.raw == "&&" {
+                Logic::And
+            } else {
+                Logic::Or
+            };
+            let mut next = self.next_pipeline().within(logic_name(&logic));
+            // In zsh an operator is inside the ones before it.
+            if next.is_err() {
+                for (outer, _) in rest.iter().rev() {
+                    next = next.within(logic_name(outer));
+                }
             }
-            let Some(next) = self.pipeline()? else { break };
-            rest.push((
-                if op.raw == "&&" {
-                    Logic::And
-                } else {
-                    Logic::Or
-                },
-                next,
-            ));
+            let Some(next) = next? else { break };
+            rest.push((logic, next));
         }
         Ok(Some(ListItem {
             source: &self.lex.source[start..self.lex.pos],
@@ -764,6 +830,17 @@ impl<'a> Parser<'a> {
             end: Terminator::Sync,
         }))
     }
+    /// What follows `&&` or `||`, on another line if need be.
+    fn next_pipeline(&mut self) -> Result<Option<Pipeline<'a>>> {
+        self.separators()?;
+        if self.can_start()? {
+            self.pipeline()
+        } else if matches!(self.peek(Command)?.raw, "&" | "&!" | "&|") {
+            Err(self.command_error()?)
+        } else {
+            Ok(None)
+        }
+    }
     fn can_start(&mut self) -> Result<bool> {
         let t = self.peek(Command)?;
         Ok(match t.kind {
@@ -775,6 +852,7 @@ impl<'a> Parser<'a> {
     }
     fn short_body(&mut self, plain_brace: bool) -> Result<List<'a>> {
         self.plain_brace = plain_brace;
+        self.behind = Command;
         let result = if self.can_start()? {
             self.sublist().map(|item| item.into_iter().collect())
         } else {
@@ -806,8 +884,16 @@ impl<'a> Parser<'a> {
                 } else {
                     Pipe::StdoutStderr
                 });
-                self.separators()?;
-                let Some(next) = self.command()? else {
+                let mut next = self.separators().and_then(|()| self.command());
+                if next.is_err() {
+                    for pipe in pipes.iter().rev() {
+                        next = next.within(match pipe {
+                            Pipe::Stdout => "pipe",
+                            Pipe::StdoutStderr => "errpipe",
+                        });
+                    }
+                }
+                let Some(next) = next? else {
                     return Err(self.command_error()?);
                 };
                 commands.push(next);
@@ -842,25 +928,45 @@ impl<'a> Parser<'a> {
         let plain_brace = std::mem::take(&mut self.plain_brace);
         let t = self.peek(Command)?;
         let mut form = match self.keyword(t.syntax()) {
-            "for" | "foreach" | "select" => self.nested(Self::for_loop)?,
-            "while" | "until" => self.nested(Self::while_loop)?,
-            "repeat" => self.nested(Self::repeat)?,
-            "if" => self.nested(Self::if_command)?,
-            "case" => self.nested(Self::case_command)?,
-            "[[" => self.nested(Self::test_command)?,
-            "(" => {
-                self.pop(Command)?;
-                let list = self.nested(|p| p.list(&[")"]))?;
-                self.expect(Command, ")")?;
-                Form::Subshell(list)
+            word @ ("for" | "foreach" | "select") => {
+                let name = match word {
+                    "for" => "for",
+                    "foreach" => "foreach",
+                    _ => "select",
+                };
+                self.construct(name, |p| p.nested(Self::for_loop))?
             }
+            "while" => self.construct("while", |p| p.nested(Self::while_loop))?,
+            "until" => self.construct("until", |p| p.nested(Self::while_loop))?,
+            "repeat" => self.construct("repeat", |p| p.nested(Self::repeat))?,
+            "if" => self.nested(Self::if_command)?,
+            "case" => self.construct("case", |p| p.nested(Self::case_command))?,
+            "[[" => self.construct("cond", |p| p.nested(Self::test_command))?,
+            "(" => self.construct("subsh", |p| {
+                p.pop(Command)?;
+                let list = p.nested(|p| p.list(&[")"]))?;
+                p.expect(Command, ")")?;
+                p.behind = Command;
+                Ok(Form::Subshell(list))
+            })?,
             "{" if !plain_brace => {
-                let body = self.nested(Self::braces)?;
-                if self.eat(Command, "always")? {
-                    self.separators()?;
+                let (body, always) = self.construct("cursh", |p| {
+                    let body = p.nested(Self::braces)?;
+                    p.behind = Command;
+                    let always = p.eat(Command, "always")?;
+                    if always {
+                        p.separators()?;
+                    }
+                    Ok((body, always))
+                })?;
+                if always {
                     Form::Always {
                         body,
-                        cleanup: self.nested(Self::braces)?,
+                        cleanup: self.construct("always", |p| {
+                            let cleanup = p.nested(Self::braces)?;
+                            p.behind = Command;
+                            Ok(cleanup)
+                        })?,
                     }
                 } else {
                     Form::Group(body)
@@ -869,6 +975,7 @@ impl<'a> Parser<'a> {
             "time" if !self.in_time => {
                 self.pop(Command)?;
                 self.in_time = true;
+                self.behind = Command;
                 let timed = if self.can_start()? {
                     self.nested(Self::pipeline)?.map(Box::new)
                 } else {
@@ -887,22 +994,24 @@ impl<'a> Parser<'a> {
             }
             _ if t.kind == Kind::Arithmetic => {
                 self.pop(Command)?;
+                self.behind = Command;
                 Form::Arithmetic(&t.raw[2..t.raw.len() - 2])
             }
             _ => self.simple(&mut redirections, plain_brace)?,
         };
+        let behind = self.behind;
         loop {
-            let t = self.peek(Argument)?;
+            let t = self.peek(behind)?;
             if t.kind == Kind::Redirection {
-                redirections.push(self.redirect(Argument)?);
+                redirections.push(self.redirect(behind)?);
             } else if let Form::Function {
                 names, arguments, ..
             } = &mut form
                 && names.is_empty()
                 && t.kind == Kind::Word
-                && !self.closing_brace(self.keyword(t.raw))
+                && !self.closing_brace(t)
             {
-                arguments.push(self.pop(Argument)?.raw);
+                arguments.push(self.pop(behind)?.raw);
             } else {
                 break;
             }
@@ -925,7 +1034,7 @@ impl<'a> Parser<'a> {
             *documents = first_document..self.documents.len();
         }
         Ok(Some(ast::Command {
-            source: self.lex.source[start..self.lex.pos].trim_end(),
+            source: trim_command(&self.lex.source[start..self.lex.pos]),
             form,
             redirections,
         }))
@@ -946,7 +1055,7 @@ impl<'a> Parser<'a> {
             Argument
         })?;
         if target.kind != Kind::Word
-            || self.closing_brace(target.raw)
+            || self.closing_brace(target)
             || (operator == "<" && target.raw.starts_with(">("))
             || (matches!(operator, ">" | ">!" | ">|") && target.raw.starts_with("<("))
             || (matches!(operator, "<<" | "<<-") && target.raw.replace("\\\n", "").contains('\n'))
@@ -980,7 +1089,7 @@ impl<'a> Parser<'a> {
             let t = self.peek(Argument)?;
             if newlines && matches!(t.raw, ";" | "\n") {
                 self.pop(Argument)?;
-            } else if t.kind == Kind::Word && !self.closing_brace(self.keyword(t.raw)) {
+            } else if t.kind == Kind::Word && !self.closing_brace(t) {
                 words.push(self.pop(Argument)?.raw);
             } else {
                 break;
@@ -989,7 +1098,7 @@ impl<'a> Parser<'a> {
         Ok(words)
     }
     fn function(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
-        self.nested(|p| p.function_body(names))
+        self.construct("function", |p| p.nested(|p| p.function_body(names)))
     }
     fn function_body(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
         let parens_form = names.is_some();
@@ -1001,7 +1110,11 @@ impl<'a> Parser<'a> {
             traced = self.eat(Argument, "-T")?;
             self.eat(Argument, "--")?;
             let mut names = vec![];
-            while self.peek(Argument)?.kind == Kind::Word && self.peek(Argument)?.raw != "{" {
+            loop {
+                let t = self.peek(Argument)?;
+                if t.kind != Kind::Word || t.raw == "{" || self.closing_brace(t) {
+                    break;
+                }
                 names.push(self.pop(Argument)?.raw);
             }
             self.eat(Argument, "()")?;
@@ -1009,7 +1122,9 @@ impl<'a> Parser<'a> {
         };
         self.separators()?;
         let body = if self.peek(Command)?.raw == "{" {
-            self.braces()?
+            let body = self.braces()?;
+            self.behind = Command;
+            body
         } else if parens_form {
             if !self.can_start()? {
                 let mut err = self.command_error()?;
@@ -1037,6 +1152,9 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.command_error()?);
         };
+        if names.is_empty() {
+            self.behind = Argument;
+        }
         let arguments = vec![];
         Ok(Form::Function {
             definition: "",
@@ -1047,8 +1165,11 @@ impl<'a> Parser<'a> {
             arguments,
         })
     }
-    fn closing_brace(&self, s: &str) -> bool {
-        s == "}" && !self.lex.options.ignore_close_braces && !self.lex.options.ignore_braces
+    fn closing_brace(&self, token: Token<'a>) -> bool {
+        token.raw.starts_with('}')
+            && self.keyword(token.syntax()) == "}"
+            && !self.lex.options.ignore_close_braces
+            && !self.lex.options.ignore_braces
     }
     fn alias_at(&self, offset: usize) -> Option<&AliasSpan> {
         let i = self.aliases.partition_point(|span| span.end <= offset);
@@ -1118,8 +1239,8 @@ impl<'a> Parser<'a> {
                     .options
                     .assignment(&t.raw[..t.raw.len() - 1])
                     .unwrap();
-                let words = self.words(true)?;
-                self.expect(Argument, ")")?;
+                let words = self.words(true).within("array")?;
+                self.expect(Argument, ")").within("array")?;
                 parts.push(Part::Assignment {
                     name,
                     append,
@@ -1143,8 +1264,9 @@ impl<'a> Parser<'a> {
                     )
                     && !(self.in_time && t.syntax() == "time")
                     && !(plain_brace && t.syntax() == "{"))
-                || self.closing_brace(self.keyword(t.raw))
+                || self.closing_brace(t)
             {
+                self.behind = c;
                 break;
             }
             let descriptor = t.raw.trim_end_matches("\\\n");
@@ -1207,6 +1329,43 @@ impl<'a> Parser<'a> {
             return Err(self.command_error()?);
         }
         Ok(Form::Simple(parts))
+    }
+}
+/// The text of a command without the blanks and continued lines behind it. A
+/// blank that a backslash quotes belongs to the last word.
+fn trim_command(mut text: &str) -> &str {
+    loop {
+        let cut = text.trim_end();
+        let backslashes = cut.bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 0 {
+            return cut;
+        }
+        match text[cut.len()..].chars().next() {
+            Some('\n') => text = &cut[..cut.len() - 1],
+            quoted => return &text[..cut.len() + quoted.map_or(0, char::len_utf8)],
+        }
+    }
+}
+#[test]
+fn a_command_keeps_the_quoted_blank_at_its_end() {
+    for (typed, text) in [
+        ("print a  ", "print a"),
+        ("print a\\ ", "print a\\ "),
+        ("print a\\  ", "print a\\ "),
+        ("print a\\\\ ", "print a\\\\"),
+        ("print a\\\n", "print a"),
+        ("{ print a }\\\n", "{ print a }"),
+        ("{ print a } \\\n \\\n", "{ print a }"),
+    ] {
+        let source = format!("{typed}| read x");
+        let script = parse(&source).unwrap();
+        assert_eq!(script.list[0].first.commands[0].source, text, "{typed:?}");
+    }
+}
+fn logic_name(logic: &Logic) -> &'static str {
+    match logic {
+        Logic::And => "cmdand",
+        Logic::Or => "cmdor",
     }
 }
 fn reserved_end(s: &str) -> bool {

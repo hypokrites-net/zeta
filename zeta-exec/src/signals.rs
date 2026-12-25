@@ -780,6 +780,7 @@ impl Shell<'_> {
         let signal = (1..NAMES.len()).contains(&n);
         let mut returned = false;
         self.eval_context.push("trap".into());
+        let constructs = std::mem::take(&mut self.prompt_context);
         let result = if let Some(body) = body {
             let result = self.evaluate_trap(&body, fds);
             // A return from a self-signal stops the enclosing function, but
@@ -818,6 +819,7 @@ impl Shell<'_> {
                 r
             }
         };
+        self.prompt_context = constructs;
         self.eval_context.pop();
         self.active_traps = outer;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));

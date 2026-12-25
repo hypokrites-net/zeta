@@ -360,7 +360,7 @@ fn valid_command(c: &Command<'_>) -> bool {
             ..
         } => {
             definition.as_ptr() == c.source.as_ptr()
-                && definition.trim_end().len() == c.source.len()
+                && crate::trim_command(definition).len() == c.source.len()
                 && c.redirections
                     .iter()
                     .filter_map(|r| r.document)

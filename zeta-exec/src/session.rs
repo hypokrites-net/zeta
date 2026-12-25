@@ -15,6 +15,8 @@ pub enum InputResult {
     Continue,
     Recall(Vec<u8>),
     Print(Vec<u8>),
+    /// The input ended before a command. IGNORE_EOF and jobs can refuse it.
+    End,
     Exit,
 }
 pub struct Interactive {
@@ -27,11 +29,20 @@ static EMPTY: Script<'static> = Script {
     documents: Vec::new(),
 };
 
+/// Whether a backslash alone joins the rows, without a word on them.
+fn without_words(source: &str) -> bool {
+    source.replace("\\\n", "").trim_ascii().is_empty()
+}
+
 /// The history keeps a line without a command if one whole word of it was read
 /// and the start of another, which can be the newline. `end` is where the
 /// reading stopped.
 fn idle_line(typed: &[u8], end: usize) -> Option<Origin> {
-    let words = zeta_parse::history_tokens(&zeta_parse::decode_source(typed), false).words;
+    let source = zeta_parse::decode_source(typed);
+    if without_words(&source) {
+        return None;
+    }
+    let words = zeta_parse::history_tokens(&source, false).words;
     let first = words.first()?.end;
     (first <= end && first < typed.len()).then_some(Origin::Idle)
 }
@@ -1355,6 +1366,7 @@ impl Interactive {
         // ^C while the line was typed takes the line back.
         sh.pending_signals(&self.fds);
         let interrupted = sh.jump == Some(Jump::TrapInterrupt);
+        sh.prompt_context.clear();
         sh.end_line();
         if sh.jump.is_some() {
             return Ok(InputResult::Exit);
@@ -1401,18 +1413,25 @@ impl Interactive {
                 changed: false,
             }
         };
-        if action == Action::Recall {
-            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
-            return Ok(match sh.pass_line(&self.fds) {
-                InputResult::Complete => InputResult::Recall(line),
-                exit => exit,
-            });
-        }
-        let input = match sh.alias_input(&line) {
+        // Only the end of the whole input can be without a newline.
+        let end: &[u8] = if newline || !eof { b"\n" } else { b"" };
+        let read = [&line, end].concat();
+        let recall = action == Action::Recall;
+        let input = match sh.alias_input(&read) {
             Ok(input) => input,
-            Err(err) => {
-                sh.last = sh.report(err, &self.fds, None);
-                return Ok(InputResult::Complete);
+            Err(_) if recall => read.as_slice().into(),
+            Err(mut err) => {
+                err.location = None;
+                let function = err.message.starts_with(zeta_parse::ALIAS_FUNCTION_ERROR);
+                sh.report(err, &self.fds, None);
+                if function {
+                    let error = Fault::error("parse error near `()'");
+                    sh.report(error, &self.fds, None);
+                }
+                let line = sh.stored_text(&line);
+                let origin = idle_line(&read, read.len());
+                sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
+                return Ok(sh.fail_line(&self.fds));
             }
         };
         let source = zeta_parse::decode_source(&input);
@@ -1422,29 +1441,38 @@ impl Interactive {
             ..sh.parser_options()
         };
         let candidates = correction::Candidates::default();
-        let parsed = zeta_parse::parse_with(&source, options);
-        if !eof
-            && (line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-                || match &parsed {
-                    Err(e) => {
-                        e.offset >= source.trim_end().len()
-                            || e.message.starts_with("unmatched")
-                            || e.message.starts_with("closing")
-                    }
-                    Ok(ast) => ast.documents.iter().any(|doc| !doc.terminated),
-                })
+        let reading = zeta_parse::Options {
+            asks: !eof,
+            ..options
+        };
+        let mut parsed = zeta_parse::parse_lines(&source, source.encoding(), reading);
+        if let Err(zeta_parse::Error {
+            open: Some(open), ..
+        }) = &mut parsed
         {
+            // The second prompt has the names from the outside in.
+            open.reverse();
+            sh.prompt_context = std::mem::take(open);
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
+        }
+        if recall {
+            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
+            return Ok(match sh.pass_line(&self.fds) {
+                InputResult::Complete => InputResult::Recall(line),
+                exit => exit,
+            });
         }
         let mut script = match parsed {
             Ok(v) => v,
             Err(e) => {
                 let line = sh.stored_text(&line);
                 // A line whose first word is wrong is not kept.
-                let end: &[u8] = if newline { b"\n" } else { b"" };
-                let origin = idle_line(&[&input, end].concat(), e.offset);
+                let origin = idle_line(&input, e.offset);
                 sh.report(Fault::error(e.message), &self.fds, None);
+                if let Some((_, context)) = e.context {
+                    sh.report(Fault::error(context), &self.fds, None);
+                }
                 sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
                 return Ok(sh.fail_line(&self.fds));
             }
@@ -1477,12 +1505,14 @@ impl Interactive {
             _ => {}
         }
         let line = sh.stored_text(&line);
-        let origin = if script.list.is_empty() {
-            Origin::Idle
+        let origin = if !script.list.is_empty() {
+            Some(Origin::Typed)
+        } else if without_words(&zeta_parse::decode_source(&read)) {
+            None
         } else {
-            Origin::Typed
+            Some(Origin::Idle)
         };
-        let runs = sh.keep_input(&line, newline, Some(origin), &mut self.fds, &mut display)?;
+        let runs = sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
         if sh.jump.is_some_and(Jump::exits) {
             return Ok(InputResult::Exit);
         }
@@ -1494,7 +1524,12 @@ impl Interactive {
             display(Progress::Line(&line))?;
         }
         if !runs || script.list.is_empty() {
-            return Ok(sh.pass_line(&self.fds));
+            let result = sh.pass_line(&self.fds);
+            let ended = eof && script.list.is_empty();
+            return Ok(match result {
+                InputResult::Complete if ended => InputResult::End,
+                result => result,
+            });
         }
         if answer == correction::Answer::Abandon {
             return Ok(sh.pass_line(&self.fds));
@@ -1541,10 +1576,11 @@ impl Interactive {
         read: &[u8],
         mut display: impl FnMut(Progress<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
+        let sh = &mut self.shell;
+        sh.prompt_context.clear();
         if read.trim_ascii().is_empty() {
             return Ok(());
         }
-        let sh = &mut self.shell;
         let line = read.strip_suffix(b"\n").unwrap_or(read);
         let cwd = sh.cwd.clone();
         let expansion = if sh.options.contains_id(opt!("banghist")) {

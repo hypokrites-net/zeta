@@ -1929,7 +1929,7 @@ impl<'a> Shell<'a> {
         let stdin = self.options.remove_id(opt!("shinstdin"));
         // The file's own shell reports it, so PS4's %N names the file.
         self.source_trace_pending = self.options.contains_id(opt!("sourcetrace"));
-        let result = run(self);
+        let result = self.outside_constructs(run);
         self.source_trace_pending = false;
         if stdin {
             self.options.insert_id(opt!("shinstdin"));
@@ -1959,7 +1959,10 @@ impl<'a> Shell<'a> {
     /// Command and process substitutions: zsh keeps lineno while it runs the
     /// substitution's text, so its lines count on from the enclosing command.
     fn evaluate_substitution(&mut self, bytes: &[u8], fds: &Descriptors) -> Result<i32> {
-        self.evaluate_at(bytes, self.name, fds, self.line)
+        self.prompt_context.push("cmdsubst");
+        let status = self.evaluate_at(bytes, self.name, fds, self.line);
+        self.prompt_context.pop();
+        status
     }
     fn evaluate_at(
         &mut self,
@@ -2100,7 +2103,6 @@ impl<'a> Shell<'a> {
             state: ShellState::Borrowed(&mut self.state),
             widget_refresh: self.widget_refresh.clone(),
         };
-        let context = std::mem::take(&mut nested.prompt_context);
         if std::mem::take(&mut nested.source_trace_pending) {
             let line = std::mem::replace(&mut nested.line, 1);
             let _ = nested.trace_line(b"<sourcetrace>", fds);
@@ -2111,8 +2113,15 @@ impl<'a> Shell<'a> {
             nested.jump = None;
         }
         nested.stdin_event = outer_stdin_event;
-        nested.prompt_context = context;
         result
+    }
+    /// Functions that commands call, sourced files and traps start with no
+    /// construct around them for `%_`. Hooks and widgets keep the outer ones.
+    fn outside_constructs<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let constructs = std::mem::take(&mut self.prompt_context);
+        let value = run(self);
+        self.prompt_context = constructs;
+        value
     }
     fn source_line(&self, word: &str) -> Option<usize> {
         if let Some(line) = self.eval_line {
@@ -2373,6 +2382,7 @@ impl<'a> Shell<'a> {
                     Err(e) => self.report(e, effective, None),
                 };
             }
+            let constructs = self.prompt_context.len();
             for (i, (op, pipe)) in pipes.into_iter().flatten().enumerate() {
                 if self.jump.is_some() {
                     break;
@@ -2399,6 +2409,13 @@ impl<'a> Shell<'a> {
                         self.own_command = Some(std::ptr::from_ref(cmd) as usize);
                     }
                     let checked_in_body = self.eval_pipeline(pipe, effective);
+                    // The next one that runs is inside the operator behind this.
+                    if let Some((logic, _)) = item.rest.get(i) {
+                        self.prompt_context.push(match logic {
+                            Logic::And => "cmdand",
+                            Logic::Or => "cmdor",
+                        });
+                    }
                     self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
@@ -2460,6 +2477,7 @@ impl<'a> Shell<'a> {
                     }
                 }
             }
+            self.prompt_context.truncate(constructs);
             // DEBUG observes one whole sublist. A group or sourced script
             // may have left the line at its last inner command.
             if !before && !job_command && self.prepare_debug(item.source) {
@@ -2710,7 +2728,11 @@ impl<'a> Shell<'a> {
             let mut workers = Vec::new();
             let mut input = None;
             let mut last = 0;
+            let constructs = self.prompt_context.len();
             let started = pipe.commands.iter().enumerate().try_for_each(|(i, cmd)| {
+                if i > 0 {
+                    self.prompt_context.push("pipe");
+                }
                 let mut fds = inherited.clone();
                 let mut connected = Connected::new();
                 if let Some(reader) = input.take() {
@@ -2754,6 +2776,7 @@ impl<'a> Shell<'a> {
                 }
                 Ok::<_, Fault>(())
             });
+            self.prompt_context.truncate(constructs);
             // After an error nobody writes to the last stage that started.
             drop(input);
             let mut statuses = Vec::with_capacity(pipe.commands.len());
@@ -3414,7 +3437,9 @@ impl<'a> Shell<'a> {
         if has_lists(cmd) || matches!(cmd.form, Form::Subshell(_)) {
             self.previous_arg.clear();
         }
+        let constructs = self.prompt_context.len();
         let mut result = self.form(cmd, fds);
+        self.prompt_context.truncate(constructs);
         if let Err(error) = &mut result {
             // An error in the header of a compound command is no failed
             // command that the list could go on from.
@@ -3434,9 +3459,13 @@ impl<'a> Shell<'a> {
         result
     }
 
+    /// The caller takes back what this puts in `prompt_context`.
     fn form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {
         match &cmd.form {
-            Form::Group(body) => Ok(self.list_in_place(body, fds)),
+            Form::Group(body) => {
+                self.prompt_context.push("cursh");
+                Ok(self.list_in_place(body, fds))
+            }
             Form::Subshell(body) => {
                 let last = self.replaces_shell(cmd);
                 #[cfg(target_os = "linux")]
@@ -3473,26 +3502,24 @@ impl<'a> Shell<'a> {
                 branches,
                 otherwise,
             } => {
+                let mut names = ("if", "then");
                 for (test, body) in branches {
-                    self.prompt_context.push("if");
+                    self.prompt_context.push(names.0);
                     let code = self.condition_list(test, fds);
                     self.prompt_context.pop();
                     if self.jump.is_some() {
                         return Ok(code);
                     }
                     if code == 0 {
-                        self.prompt_context.push("then");
-                        let status = self.list_in_place(body, fds);
-                        self.prompt_context.pop();
-                        return Ok(status);
+                        self.prompt_context.push(names.1);
+                        return Ok(self.list_in_place(body, fds));
                     }
+                    names = ("elif", "elif-then");
                 }
                 self.prompt_context.push("else");
-                let status = otherwise
+                Ok(otherwise
                     .as_ref()
-                    .map_or(0, |body| self.list_in_place(body, fds));
-                self.prompt_context.pop();
-                Ok(status)
+                    .map_or(0, |body| self.list_in_place(body, fds)))
             }
             Form::While {
                 until,
@@ -3509,6 +3536,8 @@ impl<'a> Shell<'a> {
                     }
                     return Ok(self.last);
                 }
+                self.prompt_context
+                    .push(if *until { "until" } else { "while" });
                 let mut result = 0;
                 loop {
                     let code = self.condition_list(condition, fds);
@@ -3544,6 +3573,7 @@ impl<'a> Shell<'a> {
                 } else {
                     self.positional.clone()
                 };
+                self.prompt_context.push("for");
                 let mut code = 0;
                 let line = self.line;
                 for values in words.chunks(names.len()) {
@@ -3567,6 +3597,7 @@ impl<'a> Shell<'a> {
                 body,
             } => {
                 self.loop_math(init, fds)?;
+                self.prompt_context.push("for");
                 let mut status = 0;
                 while test.trim().is_empty() || self.loop_math(test, fds)?.truth() {
                     status = self.loop_body(body, fds);
@@ -3583,6 +3614,7 @@ impl<'a> Shell<'a> {
                 if let Some(status) = self.substitution_status.take() {
                     self.last = status;
                 }
+                self.prompt_context.push("case");
                 let mut fall_through = false;
                 let mut result = 0;
                 let tracing = self.options.contains_id(opt!("xtrace"));
@@ -3656,7 +3688,7 @@ impl<'a> Shell<'a> {
                             std::mem::replace(&mut sh.source, line_source(definition, body));
                         let name = std::mem::replace(&mut sh.name, "(anon)");
                         let first_line = std::mem::replace(&mut sh.first_line, 0);
-                        let result = sh.list(body, fds);
+                        let result = sh.outside_constructs(|sh| sh.list(body, fds));
                         sh.source = source;
                         sh.name = name;
                         sh.first_line = first_line;
@@ -3717,6 +3749,7 @@ impl<'a> Shell<'a> {
                         sh.math(&String::from_utf8_lossy(&count))
                     })?
                     .integer();
+                self.prompt_context.push("repeat");
                 let mut status = 0;
                 for _ in 0..n {
                     status = self.loop_body(body, fds);
@@ -3730,7 +3763,9 @@ impl<'a> Shell<'a> {
                 // cond.c traces the parts it evaluates, inside one `[[ ]]`.
                 let tracing = self.options.contains_id(opt!("xtrace"));
                 let outer = std::mem::replace(&mut self.cond_trace, tracing.then(Vec::new));
+                self.prompt_context.push("cond");
                 let result = self.condition(cond, fds);
+                self.prompt_context.pop();
                 let text = std::mem::replace(&mut self.cond_trace, outer);
                 if let Some(text) = text {
                     self.trace_line(&[b"[[".as_slice(), &text, b" ]]"].concat(), fds)?;
@@ -3767,7 +3802,9 @@ impl<'a> Shell<'a> {
                 }
             }
             Form::Always { body, cleanup } => {
+                self.prompt_context.push("cursh");
                 let mut code = self.list_in_place(body, fds);
+                self.prompt_context.pop();
                 if self.jump == Some(Jump::Exit) {
                     return Ok(code);
                 }
@@ -3801,7 +3838,9 @@ impl<'a> Shell<'a> {
                 } else if matches!(jump, Some(Jump::Return | Jump::EvalTrapReturn)) {
                     self.cleanup_status = Some(CleanupStatus::Return(code));
                 }
+                self.prompt_context.push("always");
                 let cleanup_status = self.list_in_place(cleanup, fds);
+                self.prompt_context.pop();
                 self.cleanup_status = outer_pending;
                 let mut cleared = |name| self.get(name).is_none_or(|value| value.scalar() == b"0");
                 if error && cleared("TRY_BLOCK_ERROR")
@@ -3837,6 +3876,7 @@ impl<'a> Shell<'a> {
                 if choices.is_empty() {
                     return Ok(0);
                 }
+                self.prompt_context.push("select");
                 let mut page = Some(0usize);
                 let mut next_page = 0;
                 let mut result = 0;
@@ -3950,14 +3990,19 @@ impl<'a> Shell<'a> {
     }
 
     fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
+        let constructs = self.prompt_context.len();
+        self.prompt_context.push("math");
         let value = if self.options.contains_id(opt!("xtrace")) {
             self.math_source(expr, fds).and_then(|text| {
+                self.prompt_context.pop();
                 self.trace_line(&[b"(( ", text.as_bytes(), b" ))"].concat(), fds)?;
+                self.prompt_context.push("math");
                 self.math(&text)
             })
         } else {
             self.math_word(expr, fds)
         };
+        self.prompt_context.truncate(constructs);
         value.map(|v| i32::from(!v.truth())).map_err(|e| Fault {
             code: 2,
             ends_list: false,
@@ -3972,7 +4017,8 @@ impl<'a> Shell<'a> {
                 return sh.math_word(expr, fds);
             }
             let text = sh.math_source(expr, fds)?;
-            sh.trace_line(text.as_bytes(), fds)?;
+            let shown = text.trim_start_matches([' ', '\t']);
+            sh.trace_line(shown.as_bytes(), fds)?;
             sh.math(&text)
         })
     }
@@ -4450,7 +4496,7 @@ impl<'a> Shell<'a> {
                 .map(Stage::Running);
         }
         if matches!(precommand, None | Some("-" | "exec")) && self.functions.contains_key(name) {
-            let result = self.call_function(name, args, fds)?;
+            let result = self.outside_constructs(|sh| sh.call_function(name, args, fds))?;
             return Ok(Stage::Finished(result));
         }
         // Outside POSIX mode, command queries still describe builtins, but

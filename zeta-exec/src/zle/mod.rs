@@ -823,7 +823,7 @@ impl Shell<'_> {
         }
         let mark = self.setting("PROMPT_EOL_MARK", "%B%S%#%s%b");
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        let mark = self.with_prompt(false, columns, fds, |prompt| prompt.expand(&mark));
+        let mark = self.with_prompt(columns, fds, |prompt| prompt.expand(&mark));
         let width = display::width(&mark);
         // A terminal that wraps at once would leave an empty line.
         let late = self
@@ -847,7 +847,7 @@ impl Shell<'_> {
         if !self.options.contains("promptpercent") && !self.options.contains("promptbang") {
             return (left, right);
         }
-        self.with_prompt(continuation, columns, fds, |prompt| {
+        self.with_prompt(columns, fds, |prompt| {
             (prompt.expand(&left), prompt.expand(&right))
         })
     }
@@ -897,7 +897,7 @@ impl Shell<'_> {
         expand: impl FnOnce(&mut Prompt<'_>) -> String,
     ) -> String {
         let attributes = std::mem::take(&mut self.prompt_attributes);
-        let (text, attributes, shown) = self.with_prompt(false, columns, fds, |prompt| {
+        let (text, attributes, shown) = self.with_prompt(columns, fds, |prompt| {
             prompt.attributes = attributes.into();
             let text = expand(prompt);
             let shown = prompt.eval_lines.as_ref().map_or(0, std::cell::Cell::get);
@@ -909,7 +909,6 @@ impl Shell<'_> {
     }
     fn with_prompt<T>(
         &mut self,
-        continuation: bool,
         columns: usize,
         fds: &Descriptors,
         run: impl FnOnce(&mut Prompt<'_>) -> T,
@@ -1002,7 +1001,6 @@ impl Shell<'_> {
             level,
             psvar,
             elapsed: self.elapsed_seconds(),
-            continuation,
             columns,
             attributes: Default::default(),
         };
@@ -3070,8 +3068,10 @@ fn perform<T: Terminal>(
         bell(t)?;
         return Ok(true);
     }
+    // At the second prompt the key is one like any other.
     if e.keys == [4]
         && e.line.text.is_empty()
+        && e.prebuffer.is_empty()
         && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
     {
         if !e.ignore_eof {
@@ -3256,7 +3256,6 @@ impl Interactive {
             memory.stack.append(&mut self.shell.buffer_stack);
             let mut stacked = None;
             if initial.is_empty()
-                && pre.is_empty()
                 && let Some((text, at)) = memory.stack.pop()
             {
                 initial = String::from_utf8_lossy(&text).into_owned();
@@ -3483,7 +3482,8 @@ impl Interactive {
                         decoder.push(keys);
                     }
                     decoder.line_aborted();
-                    self.abandon(pre.as_bytes(), |_| term.release())?;
+                    // Empty when a widget has put the lines aside.
+                    self.abandon(e.prebuffer.as_bytes(), |_| term.release())?;
                     pre.clear();
                     continue;
                 }
@@ -3532,7 +3532,7 @@ impl Interactive {
             }
             match submitted? {
                 InputResult::Continue => continue,
-                InputResult::Exit => break,
+                InputResult::End | InputResult::Exit => break,
                 InputResult::Recall(s) => initial = String::from_utf8_lossy(&s).into_owned(),
                 InputResult::Print(s) => {
                     term.write(&s)?;

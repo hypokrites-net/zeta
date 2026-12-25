@@ -34,6 +34,13 @@ impl Lexer<'_> {
         Ok(self.pos)
     }
     fn quote(&mut self, quote: char, ansi: bool, depth: usize) -> Result<()> {
+        self.quoted(quote, ansi, depth).within(match quote {
+            '"' => "dquote",
+            '`' => "bquote",
+            _ => "quote",
+        })
+    }
+    fn quoted(&mut self, quote: char, ansi: bool, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
         while let Some(c) = self.bump() {
             if c == quote {
@@ -60,7 +67,7 @@ impl Lexer<'_> {
                 self.quote('`', false, depth)?;
             }
         }
-        Err(Error::new(self.pos, format!("unmatched {quote}")))
+        Err(self.ended(|| format!("unmatched {quote}")))
     }
     /// gethere scans an unquoted body like double-quoted input, except that
     /// both quote characters themselves are literal at the outermost level.
@@ -77,8 +84,16 @@ impl Lexer<'_> {
         }
         Ok(())
     }
+    /// What the end of the source is in the middle of a word.
+    fn ended<M: Into<String>>(&self, message: impl FnOnce() -> M) -> Error {
+        if self.options.asks {
+            Error::more(self.pos)
+        } else {
+            Error::new(self.pos, message())
+        }
+    }
     fn expansion_error(&self, mut err: Error, context: DollarContext) -> Error {
-        if err.is_nesting_limit() {
+        if err.passes() {
             return err;
         }
         let outer = match context {
@@ -104,6 +119,7 @@ impl Lexer<'_> {
             depth: self.depth + depth + 1,
             ..*self
         })
+        .within("cmdsubst")
         .map_err(|e| self.expansion_error(e, context))?;
         Ok(())
     }
@@ -117,7 +133,7 @@ impl Lexer<'_> {
             }
         }
         if self.rest().starts_with("((") {
-            match self.try_arithmetic(depth + 1) {
+            match self.try_arithmetic(depth + 1).within("mathsubst") {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(mut err) => {
@@ -136,17 +152,18 @@ impl Lexer<'_> {
             Some('{') => {
                 self.pos += 1;
                 if !unquoted {
-                    self.quoted_parameter(depth + 1, context)?;
+                    self.quoted_parameter(depth + 1, context)
                 } else {
                     let nest_braces = !self.options.ignore_braces
                         || self.rest().starts_with([' ', '\t', '|', '{']);
-                    self.balanced('}', depth + 1, nest_braces)?;
+                    self.balanced('}', depth + 1, nest_braces)
                 }
+                .within("braceparam")?;
             }
             Some('[') => {
                 self.pos += 1;
-                if let Err(mut err) = self.math(']', depth + 1, None) {
-                    if err.is_nesting_limit() {
+                if let Err(mut err) = self.math(']', depth + 1, None).within("mathsubst") {
+                    if err.passes() {
                         return Err(err);
                     }
                     if let DollarContext::Word(start) = context {
@@ -178,7 +195,7 @@ impl Lexer<'_> {
                 self.pos = math.pos + 1;
                 Ok(true)
             }
-            Err(e) if e.is_nesting_limit() => Err(e),
+            Err(e) if e.passes() => Err(e),
             // Without the first closing parenthesis there is no complete
             // subshell to try instead. Keep the arithmetic spelling intact.
             Err(e) if math.rest().is_empty() && e.message == ARITHMETIC_ERROR => Err(Error::near(
@@ -237,7 +254,7 @@ impl Lexer<'_> {
                 _ => {}
             }
         }
-        Err(Error::new(self.pos, ARITHMETIC_ERROR))
+        Err(self.ended(|| ARITHMETIC_ERROR))
     }
     fn quoted_parameter(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
@@ -265,7 +282,7 @@ impl Lexer<'_> {
         if context == DollarContext::HereDoc {
             Ok(())
         } else {
-            Err(Error::new(self.pos, "unmatched \""))
+            Err(self.ended(|| "unmatched \""))
         }
     }
     pub(super) fn balanced(&mut self, close: char, depth: usize, nest_braces: bool) -> Result<()> {
@@ -281,18 +298,22 @@ impl Lexer<'_> {
                 '\'' | '"' | '`' => self.quote(c, false, depth)?,
                 '$' => self.dollar(depth, DollarContext::Parameter)?,
                 '(' if close == ')' => self.balanced(')', depth + 1, nest_braces)?,
-                '{' if close == '}' && nest_braces => self.balanced('}', depth + 1, nest_braces)?,
+                '{' if close == '}' && nest_braces => {
+                    let nested = self.balanced('}', depth + 1, nest_braces);
+                    if self.options.ignore_braces {
+                        nested?
+                    } else {
+                        nested.within("brace")?
+                    }
+                }
                 '[' if close == ']' => self.balanced(']', depth + 1, nest_braces)?,
                 _ => {}
             }
         }
-        Err(Error::new(
-            self.pos,
-            match close {
-                '}' => "closing brace expected",
-                _ => "parse error near `\\n'",
-            },
-        ))
+        Err(self.ended(|| match close {
+            '}' => "closing brace expected",
+            _ => "parse error near `\\n'",
+        }))
     }
 }
 
@@ -322,9 +343,9 @@ impl<'a> Lexer<'a> {
         let scan = self.math(')', 1, Some(&mut semis));
         let closed = scan.is_ok();
         if let Err(e) = scan
-            && e.is_nesting_limit()
+            && e.passes()
         {
-            return Err(e);
+            return Err(e).within("math");
         }
         let end = self.pos - usize::from(closed);
         if !closed || !self.rest().starts_with(')') || semis.len() < 2 {
@@ -399,6 +420,9 @@ impl<'a> Lexer<'a> {
                 '}' => braces -= 1,
                 _ => {}
             }
+        }
+        if self.options.asks && self.rest().is_empty() {
+            return Err(Error::more(self.pos));
         }
         // lex.c's {foo} rule applies to the last character of a completed STRING.
         if unmatched_brace_end == Some(self.pos)
