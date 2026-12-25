@@ -402,7 +402,16 @@ fn check_host(host: &OsStr, compare: bool, suites: &[String], dir: &Path) -> io:
     probe
         .args(["-fc", "f() { local -nu r=$1 }; f x"])
         .stdin(Stdio::null());
-    let has_references = runner::capture(&mut probe, None)?.status.success();
+    let started = runner::capture(&mut probe, None).map_err(|error| {
+        io::Error::other(format!(
+            "{} did not start ({error}), and {} need a zsh that drives their terminal. \
+             Set ZETA_ORACLE_ZSH to a zsh built from the development version \
+             (docs/TESTING.md, \"zsh's suites\")",
+            shell_path(Path::new(host)),
+            needy.join(", ")
+        ))
+    })?;
+    let has_references = started.status.success();
     host_refusal(host, &needy, has_references).map_or(Ok(()), |text| Err(io::Error::other(text)))
 }
 
@@ -506,15 +515,32 @@ fn suite_environment(
     Ok(())
 }
 
-pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
+/// What a run needs before its first suite: the time limit of a suite, the
+/// folder of the suites, the native zsh and the driver.
+fn start(
+    compare: bool,
+    suites: &[String],
+) -> io::Result<(Duration, std::path::PathBuf, std::ffi::OsString, String)> {
     let limit = timeout(env::var_os("ZETA_SUITE_TIMEOUT_SECS").as_deref())?;
     let dir = fs::canonicalize(xtask::test_dir()?)?;
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
-    let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
+    object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
     if compare || !cfg!(windows) {
         check_host(&native, compare, suites, &dir)?;
     }
+    Ok((limit, dir, native, source))
+}
+
+/// Refuses what a run of these suites would refuse before its first suite,
+/// and gives the folder of the suites.
+pub(super) fn check(suites: &[String]) -> io::Result<std::path::PathBuf> {
+    start(false, suites).map(|(_, dir, ..)| dir)
+}
+
+pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
+    let (limit, dir, native, source) = start(compare, suites)?;
+    let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     // Several upstream cases inspect the basename of argv[0]. Invoke the
@@ -1248,7 +1274,7 @@ fn timeout_fails_run_and_next_suite_still_runs() {
 }
 
 /// The cases of a suite file: the status lines in its `%test` section.
-fn declared_cases(source: &[u8]) -> usize {
+pub(super) fn declared_cases(source: &[u8]) -> usize {
     let mut active = false;
     let mut count = 0;
     for line in source.split(|&b| b == b'\n') {
@@ -1332,6 +1358,85 @@ impl std::fmt::Display for Tally {
             0 => Ok(()),
             n => write!(f, ", {n} not applicable"),
         }
+    }
+}
+
+/// The figures of a line that a [`Tally`] was written as.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) struct TallyCounts {
+    pub(super) matched: usize,
+    pub(super) cases: usize,
+    pub(super) unstarted: usize,
+}
+
+pub(super) fn tally_counts(line: &str) -> Option<TallyCounts> {
+    let (matched, rest) = line.split_once('/')?;
+    let (cases, rest) = rest.split_once(" cases matched, ")?;
+    let mut unstarted = None;
+    for (n, part) in rest.split(", ").enumerate() {
+        let (count, what) = part.split_once(' ')?;
+        let count = count.parse::<usize>().ok()?;
+        let expected = [
+            "failed",
+            "xpassed",
+            "skipped",
+            "not started",
+            "not applicable",
+        ];
+        if expected.get(n) != Some(&what) {
+            return None;
+        }
+        if what == "not started" {
+            unstarted = Some(count);
+        }
+    }
+    Some(TallyCounts {
+        matched: matched.parse().ok()?,
+        cases: cases.parse().ok()?,
+        unstarted: unstarted?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_tally_is_read_back_from_its_line() {
+    let mut tally = Tally {
+        declared: 26,
+        matched: 17,
+        failed: 2,
+        xpassed: 1,
+        skipped: 1,
+        na: 0,
+    };
+    let counts = TallyCounts {
+        matched: 17,
+        cases: 26,
+        unstarted: 5,
+    };
+    assert_eq!(tally_counts(&tally.to_string()), Some(counts));
+    tally.na = 3;
+    let line = tally.to_string();
+    assert!(
+        line.ends_with(", 2 not started, 3 not applicable"),
+        "{line}"
+    );
+    assert_eq!(
+        tally_counts(&line),
+        Some(TallyCounts {
+            unstarted: 2,
+            ..counts
+        })
+    );
+    for other in [
+        "",
+        "Passed (exit status: 0)",
+        "17/26 cases matched",
+        "17/26 cases matched, 2 failed, 1 xpassed, 1 skipped",
+        "17/26 cases matched, 2 failed, 1 skipped, 1 xpassed, 5 not started",
+        "x/26 cases matched, 2 failed, 1 xpassed, 1 skipped, 5 not started",
+        "17/26 cases matched, 2 failed, 1 xpassed, 1 skipped, 5 not started, 1 more",
+    ] {
+        assert_eq!(tally_counts(other), None, "{other}");
     }
 }
 

@@ -8,8 +8,8 @@ suites ([examples](#different-on-purpose)). What is new since 5.9.3 is missing o
 
 ## zsh's test suites
 
-zsh comes with 81 test suites, 2,887 cases in all. They were taken from zsh's development version of 6 September 2026
-(commit `a37653f18`), which is newer than 5.9.3, and run by zsh's own test driver in zeta 1.0.0a, on Ubuntu 24.04
+zsh comes with 81 test suites, 2,887 cases in all. They were taken from zsh's development version of 15 December 2026
+(commit `83fbf2047`), which is newer than 5.9.3, and run by zsh's own test driver in zeta 1.0.0a, on Ubuntu 24.04
 in WSL 2 and on Windows 11.
 
 | | Linux | Windows |
