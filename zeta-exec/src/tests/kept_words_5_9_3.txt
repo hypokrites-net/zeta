@@ -54,9 +54,15 @@
 = 0
 1|111110111110111110 000100000100000100 010100010100010100 000010000010000010 001110001110001110 000001000001000001 000100000100000100 000100000100000100 
 # parameter
-### x=a.gz; for p in '*.gz' '*.c' 'a.*' '(a|b).gz' '*.gz'; do for i in 1 2 3; do [[ $x = $~p ]] && print -n 1 || print -n 0; case $x in ($~p) print -n 1;; (*) print -n 0;; esac; [[ $x = $p ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
+### x=a.gz; for p in '*.gz' '*.c' 'a.*' '(a|b).gz' '*.gz'; do for i in 1 2 3; do [[ $x = $~p ]] && print -n 1 || print -n 0; case $x in ($~p) print -n 1;; ($x) print -n 0;; esac; [[ $x = $p ]] && print -n 1 || print -n 0; done; print -n ' '; done; print
 = 0
 1|110110110 000000000 110110110 110110110 110110110 
+### x='$x'; for i in 1 2 3 4 5 6; do [[ '$x' = $x ]] && print -n 1 || print -n 0; case '$x' in ($x) print -n 1;; ($~x) print -n 2;; esac; (( i == 3 )) && x='?x'; done; print
+= 0
+1|111111020202
+### IFS=x; for i in 1 2 3 4 5 6; do [[ x = [[:IFS:]] ]] && print -n 1 || print -n 0; [[ y = [[:IFS:]] ]] && print -n 1 || print -n 0; case y in ([[:IFS:]]|[[:IFSSPACE:]]) print -n 1;; ([[:WORD:]]) print -n 2;; esac; (( i == 3 )) && IFS=y WORDCHARS=; done; print
+= 0
+1|102102102011011011
 # trace
 ### x=a.gz; for i in 1 2 3; do case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]; done; set -x; case $x in (*.(c|gz)) ;; esac; [[ $x = *.(c|gz) ]]
 = 0

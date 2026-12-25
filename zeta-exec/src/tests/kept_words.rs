@@ -102,14 +102,18 @@ fn a_kept_pattern_does_not_answer_for_another_value() {
     kept_and_right("value");
 }
 
+/// A word with a parameter, a word that is the text of its own value, and
+/// a class that the shell fills from IFS or WORDCHARS.
 #[test]
-fn a_word_with_a_parameter_is_read_on_every_pass() {
-    for counts in run("parameter") {
-        // Five values of the parameter, three passes each, three words. And
-        // the star of the last arm, which is a word without a parameter: it
-        // is reached in three passes, read in two and kept for the third.
-        assert_eq!((counts.read, counts.kept), (45 + 2, 1), "{counts:?}");
+fn a_word_that_depends_on_a_parameter_is_read_on_every_pass() {
+    let counts = run("parameter");
+    assert_eq!(counts.len(), 3);
+    for counts in &counts {
+        assert_eq!(counts.kept, 0, "{counts:?}");
     }
+    // Five values of the parameter, three passes each, three words. The
+    // other arm is a value without a sign of a pattern, which is compared.
+    assert_eq!(counts[0].read, 45);
 }
 
 #[test]
@@ -138,10 +142,10 @@ fn what_is_kept_has_a_limit() {
     // two words of one pass do not drive each other out.
     check(&limit[..1], command_string);
     let (words, bytes, longest) = pattern::kept_words();
-    assert!(words > pattern::WORD_SLOTS * 3 / 4, "{words}");
-    assert!(words <= pattern::WORD_SLOTS, "{words}");
-    assert!(bytes <= words * pattern::WORD_BYTES, "{bytes}");
-    assert!(longest <= pattern::WORD_BYTES, "{longest}");
+    // The limit: 256 words of 128 bytes.
+    assert!(words > 192 && words <= 256, "{words}");
+    assert!(bytes <= 256 * 128, "{bytes}");
+    assert!(longest <= 128, "{longest}");
     assert_eq!(pattern::WORDS_KEPT.get() - before, 1200);
     // A word of more than the limit is read each time.
     let counts = run("limit");
