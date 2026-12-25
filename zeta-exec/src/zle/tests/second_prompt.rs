@@ -21,6 +21,10 @@ fn the_end_of_file_key_ends_no_unfinished_line() {
     let (s, _) = typed("", "if true\r\x04\x03then print alive; fi\r\x04");
     assert_eq!(output(&s, 1), "alive\n");
     assert_eq!(output(&s, 2), "");
+    // Its widget does the same with another key.
+    let keys = "if true\r\x14\x03then print alive; fi\r\x04";
+    let (s, _) = typed("bindkey '^T' delete-char-or-list", keys);
+    assert_eq!(output(&s, 1), "alive\n");
 }
 
 #[test]

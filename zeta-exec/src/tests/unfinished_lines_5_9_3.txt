@@ -1286,3 +1286,8 @@ exec a |\n	<pipe>
 exec {fd}<\n	ok
 exec {fd}<<E\n	<heredoc>
 { a } {fd}<\n	ok
+echo ${ {a,b\n	<braceparam>	setopt ignorebraces
+echo ${ {a,b\n} }\n	<braceparam> ok	setopt ignorebraces
+echo ${|{a\n	<braceparam>	setopt ignorebraces
+echo ${ {a,b\n	<braceparam>	emulate sh
+echo ${ {a,b\n	<braceparam brace>

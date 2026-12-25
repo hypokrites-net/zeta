@@ -150,6 +150,8 @@ fn running_commands_know_the_constructs_around_them() {
         ("false || false || true && S", "cmdor cmdor cmdand\n"),
         ("true && S; S", "cmdand\n\n"),
         ("true && { S } || false", "cmdand cursh\n"),
+        ("{ S } && S", "cursh\ncmdand\n"),
+        ("for x in 1; do S; done && S", "for\ncmdand\n"),
         ("if true; then : | S; fi", "then pipe\n"),
         ("if true; then : | : | S; fi", "then pipe pipe\n"),
         ("if true; then print -r -- $(S); fi", "then cmdsubst\n"),
@@ -239,6 +241,18 @@ fn a_wrong_row_ends_the_line_with_the_messages_of_zsh() {
         (
             "print $(\nif)\n",
             "zsh: parse error near `if'\nzsh: parse error in command substitution\n",
+        ),
+        (
+            "for x ($(fi)) a\n",
+            "zsh: parse error near `fi'\nzsh: parse error near `$(fi)) a'\n",
+        ),
+        (
+            "print a$(b\nfi)\n",
+            "zsh: parse error near `fi'\nzsh: parse error near `a$(b'\n",
+        ),
+        (
+            "print ${a:-$(fi)}\n",
+            "zsh: parse error near `fi'\nzsh: closing brace expected\n",
         ),
         (
             "alias f='f -x'\nf() {\n",
