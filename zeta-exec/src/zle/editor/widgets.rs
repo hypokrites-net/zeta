@@ -548,7 +548,7 @@ impl Editor {
                 );
             }
             "delete-char" | "vi-delete-char" | "delete-char-or-list" | "vi-substitute" => {
-                if len == 0 && w == "delete-char-or-list" && self.prebuffer.is_empty() {
+                if len == 0 && w == "delete-char-or-list" {
                     if !self.ignore_eof {
                         self.result = Outcome::Eof;
                     }
