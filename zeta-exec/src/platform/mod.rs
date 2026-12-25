@@ -113,7 +113,7 @@ pub(crate) mod socket;
 
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
-pub(crate) use os::{KeyInput, terminal_input};
+pub(crate) use os::{KeyInput, ask_on_terminal, terminal_input};
 pub(crate) use os::{cpu_times, resource_counters};
 pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 #[cfg(all(unix, test))]

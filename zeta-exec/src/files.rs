@@ -301,7 +301,7 @@ impl Command<'_> {
             }
         }
         if self.cmd == "mv" {
-            return fs::rename(src, to);
+            return rename(src, to);
         }
         if !symbolic {
             return fs::hard_link(src, to);
@@ -458,6 +458,36 @@ impl Command<'_> {
     }
 }
 
+#[cfg(unix)]
+use fs::rename;
+
+/// rename(2) puts a file in the place of one that may not be written to: the
+/// rights of the folder decide. Windows refuses that for a read-only file.
+#[cfg(windows)]
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let refused = match fs::rename(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+        done => return done,
+    };
+    let old = to.symlink_metadata().ok().filter(fs::Metadata::is_file);
+    let Some(mut rights) = old
+        .map(|old| old.permissions())
+        .filter(fs::Permissions::readonly)
+    else {
+        return Err(refused);
+    };
+    #[expect(clippy::permissions_set_readonly_false, reason = "Windows only")]
+    rights.set_readonly(false);
+    if fs::set_permissions(to, rights.clone()).is_err() {
+        return Err(refused);
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        // Something else stands in the way: the old file is as it was.
+        rights.set_readonly(true);
+        let _ = fs::set_permissions(to, rights);
+    })
+}
+
 fn unlink(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -607,5 +637,39 @@ mod tests {
         assert!(!dir.path().join("nested").exists());
         assert_eq!(run("zf_rm", &["-f", "missing"]), 0);
         assert_eq!(run("zf_rm", &["first"]), 0);
+    }
+
+    /// As rename(2) on Linux, where the folder decides. `compdump` ends so.
+    #[cfg(windows)]
+    #[test]
+    fn mv_replaces_a_read_only_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let fds = Descriptors::new();
+        let mut run =
+            |name, words: &[&str]| state.shell.files_builtin(name, &args(words), &fds).unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let read_only = |path: &Path| {
+            let mut rights = fs::metadata(path).unwrap().permissions();
+            rights.set_readonly(true);
+            fs::set_permissions(path, rights).unwrap();
+        };
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new").unwrap();
+        read_only(&old);
+        assert_eq!(run("zf_mv", &["-f", "--", "new", "old"]), 0);
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        assert!(!new.exists());
+        // A file that another program does not share stays as it was.
+        fs::write(&new, "newer").unwrap();
+        read_only(&old);
+        let held = fs::File::options().read(true).share_mode(1).open(&old);
+        assert_eq!(run("zf_mv", &["-f", "new", "old"]), 1);
+        drop(held);
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        assert!(fs::metadata(&old).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&new).unwrap(), b"newer");
     }
 }

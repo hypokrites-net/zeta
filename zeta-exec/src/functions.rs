@@ -1421,14 +1421,20 @@ impl Shell<'_> {
                 let file = loading.then(|| location.0.clone());
                 let result = self.with_completion_parameters(|sh| {
                     sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
-                        if !loading {
-                            return sh.run_function(name, &loaded, fds);
+                        let result = if loading {
+                            sh.eval_context.push("loadautofunc".into());
+                            let outer = std::mem::replace(&mut sh.script_file, file);
+                            let result = sh.run_function(name, &loaded, fds);
+                            sh.script_file = outer;
+                            sh.eval_context.pop();
+                            result
+                        } else {
+                            sh.run_function(name, &loaded, fds)
+                        };
+                        #[cfg(windows)]
+                        if name == b"compdump" {
+                            sh.drop_unmoved_dump();
                         }
-                        sh.eval_context.push("loadautofunc".into());
-                        let outer = std::mem::replace(&mut sh.script_file, file);
-                        let result = sh.run_function(name, &loaded, fds);
-                        sh.script_file = outer;
-                        sh.eval_context.pop();
                         result
                     })
                 });
