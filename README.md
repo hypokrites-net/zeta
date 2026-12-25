@@ -7,7 +7,8 @@ files, completion functions and plugins written for zsh are meant to work in it 
 
 zeta is a project of its own. The developers of zsh do not make it and do not answer for it.
 
-**This is an alpha, version 1.0.0a.** You can try it, but expect faults. Keep your present shell at hand, and do not
+**This is an alpha.** The last release is 1.0.0a; `zeta --version` names the build you have, and an odd third number,
+as in 1.0.1.5a, is a build in development. You can try it, but expect faults. Keep your present shell at hand, and do not
 give zeta work that you cannot repeat.
 
 ## How far it is

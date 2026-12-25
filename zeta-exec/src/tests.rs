@@ -5740,14 +5740,13 @@ fn zeta_version_is_the_one_public_build() {
         out,
         format!("zsh {PUBLIC_BUILD} {ZSH_VERSION} {ZSH_PATCHLEVEL}\n")
     );
-    assert_eq!(PUBLIC_BUILD, "1.0.0a");
     let functions = xtask::workspace_root().join("functions");
     let (_, out, err) = eval(&format!(
         "fpath=('{}'); autoload -Uz is-at-least
-        for v in 1.0.0a 1.0 0.1.1.0 1.0.0b 1.1; do is-at-least $v $ZETA_VERSION; print -n $?; done",
+        for v in 1.0.0a 1.0 0.1.1.0 1.0.1.1a 1.1 2.0; do is-at-least $v $ZETA_VERSION; print -n $?; done",
         functions.display()
     ));
-    assert_eq!((out.as_str(), err.as_str()), ("00011", ""));
+    assert_eq!((out.as_str(), err.as_str()), ("000011", ""));
     assert_eq!(ZSH_VERSION, "5.9.3");
     assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
 }

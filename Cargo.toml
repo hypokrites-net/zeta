@@ -4,7 +4,7 @@ members = ["liminal-net", "zeta-lex", "zeta-parse", "zeta-exec", "zeta", "xtask"
 
 [workspace.package]
 edition = "2024"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 rust-version = "1.95"
 license = "BSD-3-Clause"
 repository = "https://github.com/hypokrites-net/zeta"

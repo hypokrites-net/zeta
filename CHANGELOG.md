@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- A version has four numbers now, `MAJOR.MINOR.SUB.REVISION`, and a letter for an alpha: an odd third number is a build in
+  development, an even one a release, and the fourth counts the builds. `$ZETA_VERSION` holds all of it.
+- What else changed since 1.0.0a is in [the list of changes](docs/1.0-CHANGELOG.md), newest first.
+
 ## 1.0.0a
 
 The first public version, an alpha. It follows zsh 5.9.3.

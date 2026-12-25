@@ -557,7 +557,8 @@ mod tests {
         assert_eq!(
             banner,
             format!(
-                "zsh 5.9.3 (zeta 1.0.0a {}-{})\n",
+                "zsh 5.9.3 (zeta {} {}-{})\n",
+                zeta_exec::PUBLIC_BUILD,
                 env::consts::ARCH,
                 env::consts::OS
             )

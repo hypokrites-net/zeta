@@ -590,7 +590,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 dependencies = [
  "tempfile",
  "zeta-exec",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "zeta"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 dependencies = [
  "tempfile",
  "zeta-exec",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "zeta-exec"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 dependencies = [
  "blake3",
  "libc",
@@ -626,11 +626,11 @@ dependencies = [
 
 [[package]]
 name = "zeta-lex"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 
 [[package]]
 name = "zeta-parse"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.5"
 dependencies = [
  "zeta-lex",
 ]
