@@ -2,9 +2,12 @@
 //! Git for Windows, and says where to get them when there are none.
 use crate::{Fault, Shell, platform, word};
 use std::{
+    env,
+    ffi::OsString,
     fs::File,
     io::IsTerminal,
     sync::{Arc, atomic::Ordering},
+    thread,
 };
 
 /// The usual ones of those that Git for Windows has and Windows has not.
@@ -73,18 +76,40 @@ const TOOLS: &[&str] = &[
 ];
 
 const WHERE: &str = "zeta: Git for Windows (https://gitforwindows.org) has ls, grep and more. \
-                     A new window finds them if git is on PATH.";
+                     If a new window does not find them, add its usr\\bin to PATH.";
+
+/// A search for the tools on the path that the shell got. It goes on beside the
+/// rest of the start, which would wait for the disk otherwise.
+pub(super) struct Search(Option<thread::JoinHandle<Option<OsString>>>);
+
+impl Search {
+    /// None when the user has switched it off.
+    pub(super) fn start() -> Option<Self> {
+        if env::var_os("ZETA_NO_GIT_TOOLS").is_some_and(|value| value == "1") {
+            return None;
+        }
+        let search = thread::Builder::new()
+            .name("zeta-unix-tools".into())
+            .spawn(|| {
+                let mut environment = platform::Environment::default();
+                for name in ["PATH", "PATHEXT"] {
+                    if let Some(value) = env::var_os(name) {
+                        environment.set(name, &value);
+                    }
+                }
+                platform::path_with_tools(&environment)
+            });
+        Some(Self(search.ok()))
+    }
+}
 
 impl Shell<'_> {
     /// Before the startup files of an interactive shell, which can use the
     /// tools then and take the entry out of the path again.
-    pub(super) fn use_unix_tools(&mut self) {
-        let off = self.environment.get("ZETA_NO_GIT_TOOLS");
-        if off.is_some_and(|value| value == "1") {
-            return;
-        }
+    pub(super) fn use_unix_tools(&mut self, search: Search) {
         self.tools_untold = Some(Arc::new(true.into()));
-        if let Some(path) = platform::path_with_tools(&self.environment) {
+        let path = search.0.and_then(|search| search.join().ok()?);
+        if let Some(path) = path {
             self.environment.set("PATH", &path);
         }
     }

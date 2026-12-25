@@ -1128,16 +1128,14 @@ impl Interactive {
     ) -> io::Result<Self> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
+        #[cfg(windows)]
+        let tools = interactive.then(crate::unix_tools::Search::start).flatten();
         let mut s = Self::with_io(start_directory(), platform::inherited()?, ignore_space)?;
         s.shell.stand_here();
         let window = startup.window;
         s.shell.worker = platform::own_program();
         s.shell.own_process_ids();
         s.shell.host = Some(Default::default());
-        #[cfg(windows)]
-        if interactive {
-            s.shell.use_unix_tools();
-        }
         s.prepare_input(startup, interactive, args)?;
         s.terminal = s
             .shell
@@ -1167,7 +1165,12 @@ impl Interactive {
             s.shell.start_window(window());
         }
         s.shell.initialize_signals()?;
-        s.source_input_startup(platform::system_files(), true)?;
+        let system_files = platform::system_files();
+        #[cfg(windows)]
+        if let Some(tools) = tools {
+            s.shell.use_unix_tools(tools);
+        }
+        s.source_input_startup(system_files, true)?;
         s.shell.start_history(&s.fds);
         Ok(s)
     }

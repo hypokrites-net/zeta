@@ -181,9 +181,11 @@ Its status decides:
 zeta brings no programs such as `ls`, `sed` or `grep`. It runs those of Windows and what is on `PATH`; Git for Windows has the
 usual ones in its folder `usr\bin`.
 
-If `git.exe` of Git for Windows is on `PATH` and no `ls` is, an interactive shell adds that folder as the last entry of `PATH`
-before it reads the startup files, also with `-f`. So `find`, `sort`, `tar`, `ssh` and `curl` stay those of Windows, and
-scripts and `-c` keep the `PATH` they get. `ZETA_NO_GIT_TOOLS=1`, set before zeta starts, switches this off.
+If the folder of Git with `git.exe` (`cmd`, `bin` or `mingw64\bin`) is on `PATH` and no `ls` is, an interactive shell adds
+that `usr\bin` as the last entry of `PATH` before it reads the startup files, also with `-f`. So `find`, `sort`, `tar`, `ssh`
+and `curl` stay those of Windows, and scripts and `-c` keep the `PATH` they get. Programs started from the shell get the
+longer `PATH`: a `make` that looks for `sh` finds the one of Git. `ZETA_NO_GIT_TOOLS=1`, set before zeta starts, switches
+this off.
 
 - **zsh's functions without Unix tools:** `compinit`, `compinstall`, `zmv` and the others that come with zeta call `mv`, `rm`,
   `mkdir`, `cat`, `grep` and a few more. When there is no such program on `PATH`, zeta does it itself, for these functions only and only

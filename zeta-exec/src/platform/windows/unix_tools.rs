@@ -1,7 +1,10 @@
 //! Git for Windows has `ls`, `grep` and the like in its folder `usr\bin`, but
 //! puts only the folder of `git.exe` on the path.
 use super::*;
-use std::path::Prefix;
+use std::{
+    path::Prefix,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Whether `path` begins with a drive of this computer. A folder elsewhere can
 /// keep the shell waiting for a server that is away. No server is asked here.
@@ -27,48 +30,65 @@ fn folders(environment: &Environment) -> impl Iterator<Item = PathBuf> {
         .filter(|folder| folder.is_absolute() && on_own_drive(folder))
 }
 
-/// `usr\bin` with an `ls.exe` in the Git for Windows that `folder` is the
-/// `cmd`, `bin` or `mingw64\bin` of.
-fn tools_beside(folder: &Path) -> Option<PathBuf> {
+/// The folder `usr\bin` with an `ls.exe` of the Git for Windows whose `git.exe`
+/// is in `folder`, its `cmd`, `bin` or `mingw64\bin`. The names come first: the
+/// disk is asked about few of the folders on a path then. Links stay in the
+/// result, for one named `current` leads to the next version too.
+fn tools_of_git_in(folder: &Path) -> Option<PathBuf> {
+    let folder = std::path::absolute(folder).ok()?;
     let named = |path: &Path, name| {
         path.file_name()
             .is_some_and(|found| found.eq_ignore_ascii_case(name))
     };
     let mut root = folder.parent()?;
-    if named(folder, "bin") {
+    if named(&folder, "bin") {
         if named(root, "mingw64") {
             root = root.parent()?;
         }
-    } else if !named(folder, "cmd") {
+    } else if !named(&folder, "cmd") {
         return None;
     }
     // Any account can often make a folder `usr` at the root of a drive.
     root.parent()?;
     let tools = root.join(r"usr\bin");
-    tools.join("ls.exe").is_file().then_some(tools)
+    (folder.join("git.exe").is_file() && tools.join("ls.exe").is_file()).then_some(tools)
 }
 
-/// The Unix tools of the first Git for Windows whose `git.exe` is on the path.
+/// Those of the first such Git on the path.
 pub(crate) fn tools_of_git(environment: &Environment) -> Option<PathBuf> {
-    folders(environment).find_map(|folder| {
-        let git = folder.join("git.exe");
-        if !git.is_file() {
-            return None;
-        }
-        // A link such as `current` stays in the entry: it leads to the next
-        // version too. Only one that hides the names of Git is followed.
-        tools_beside(&std::path::absolute(&folder).ok()?)
-            .or_else(|| tools_beside(physical_path(&git).ok()?.parent()?))
-    })
+    folders(environment).find_map(|folder| tools_of_git_in(&folder))
 }
+
+/// How many threads look into the folders on the path. A look into one takes
+/// some 0.1 ms and a path can have many. The start of the shell waits for all.
+const LOOKERS: usize = 6;
 
 /// The path with the tools of Git as its last entry, if it has no `ls`. Being
-/// last they replace no program, such as the `find` and `sort` of Windows.
+/// last they come after all that was there, as the `find` and `sort` of Windows.
 pub(crate) fn path_with_tools(environment: &Environment) -> Option<OsString> {
-    let tools = tools_of_git(environment)?;
-    if folders(environment)
-        .any(|folder| probe_directory(&folder, "ls".as_ref(), environment).is_some())
-    {
+    let folders: Vec<_> = folders(environment).collect();
+    let has_ls = AtomicBool::new(false);
+    let look = &|folders: &[PathBuf]| {
+        let mut tools = None;
+        for folder in folders {
+            if has_ls.load(Ordering::Relaxed) {
+                break;
+            }
+            if probe_directory(folder, "ls".as_ref(), environment).is_some() {
+                has_ls.store(true, Ordering::Relaxed);
+            }
+            tools = tools.or_else(|| tools_of_git_in(folder));
+        }
+        tools
+    };
+    let tools = std::thread::scope(|scope| {
+        let mut parts = folders.chunks(folders.len().div_ceil(LOOKERS).max(1));
+        let first = parts.next().unwrap_or_default();
+        let rest: Vec<_> = parts.map(|part| scope.spawn(move || look(part))).collect();
+        rest.into_iter()
+            .fold(look(first), |tools, part| tools.or(part.join().ok()?))
+    })?;
+    if has_ls.into_inner() {
         return None;
     }
     let mut path = environment.lookup_path()?.to_owned();
@@ -230,6 +250,29 @@ mod tests {
     }
 
     #[test]
+    fn a_long_path_is_searched_in_its_order() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = |name: &str| place.path().join(name);
+        git(&folder("first"), WHOLE);
+        git(&folder("second"), WHOLE);
+        git(&folder("own"), &["ls.exe"]);
+        let mut path: Vec<_> = (0..4 * LOOKERS).map(|i| folder(&i.to_string())).collect();
+        for (first, second) in [(0, 1), (2, 4 * LOOKERS - 1), (9, 14)] {
+            let mut path = path.clone();
+            path[first] = folder(r"first\cmd");
+            path[second] = folder(r"second\bin");
+            let tools = added(env::join_paths(path).unwrap()).unwrap();
+            assert_eq!(Path::new(&tools), folder(r"first\usr\bin"));
+        }
+        path[0] = folder(r"first\cmd");
+        for i in 1..path.len() {
+            let mut path = path.clone();
+            path[i] = folder("own");
+            assert_eq!(added(env::join_paths(path).unwrap()), None, "{i}");
+        }
+    }
+
+    #[test]
     fn names_with_spaces_and_signs_come_through() {
         let place = tempfile::tempdir().unwrap();
         for name in [
@@ -258,10 +301,10 @@ mod tests {
         junction(&home.join("current"), &home.join("Git 2"));
         let entry = added(home.join(r"current\cmd")).unwrap();
         assert_eq!(Path::new(&entry), home.join(r"current\usr\bin"));
-        // A link to the folder of git.exe says nothing about its neighbours.
+        // The name of a link to `cmd` itself says nothing about its neighbours.
         junction(&home.join("link"), &home.join(r"Git 2\cmd"));
-        let entry = added(home.join("link")).unwrap();
-        assert_eq!(Path::new(&entry), home.join(r"Git 2\usr\bin"));
+        assert!(home.join(r"link\git.exe").is_file());
+        assert_eq!(added(home.join("link")), None);
     }
 
     #[test]
@@ -277,14 +320,17 @@ mod tests {
         let rooted = Path::new(r"\").join(&below);
         for entry in [relative, rooted] {
             assert!(!entry.is_absolute());
+            // There is no such way to another drive.
+            let same_drive = here.components().next() == root.components().next();
+            assert!(!same_drive || entry.join(r"cmd\git.exe").is_file());
             assert_eq!(tools_of_git(&on_path(entry.join("cmd"))), None);
         }
         // The root of a drive belongs to everybody.
         let (_drive, top) = TestDrive::new("git", &root);
         assert!(top.join(r"usr\bin\ls.exe").is_file());
         for folder in ["cmd", "bin", r"mingw64\bin"] {
-            assert!(tools_beside(&root.join(folder)).is_some());
-            assert_eq!(tools_beside(&top.join(folder)), None);
+            assert!(tools_of_git_in(&root.join(folder)).is_some());
+            assert_eq!(tools_of_git_in(&top.join(folder)), None);
         }
         // Nobody waits for a server.
         assert!(on_own_drive(&root));
