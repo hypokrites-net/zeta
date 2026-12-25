@@ -447,3 +447,17 @@
 > e^M
 = end abce
 = 0 abce
+
+# a subshell of a widget sets the terminal and reads a key
+! unix
+: bindkey -e; w() { local s=$(stty -g </dev/tty); (stty sane </dev/tty; read -k y; note "$? $y"; read -s -d : y </dev/tty; note "$? $y"); stty $s </dev/tty }; zle -N w; bindkey '^T' w
+> ^T
+> sleep 0.2
+> b
+= 0 b
+> sleep 0.2
+> cd:
+= 0 cd
+> sleep 0.2
+> e^F
+= snap self-insert main () $'e' 1 0
