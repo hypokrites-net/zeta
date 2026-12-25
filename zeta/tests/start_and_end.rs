@@ -28,11 +28,7 @@ fn text(bytes: &[u8]) -> String {
 
 fn home(rc: &str) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
-    fs::write(
-        home.path().join(".zshrc"),
-        format!("PS1= PS2=; unsetopt promptsp\n{rc}\n"),
-    )
-    .unwrap();
+    fs::write(home.path().join(".zshrc"), format!("PS1= PS2=\n{rc}\n")).unwrap();
     home
 }
 

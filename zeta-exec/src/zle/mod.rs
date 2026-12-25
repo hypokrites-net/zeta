@@ -814,8 +814,7 @@ impl Shell<'_> {
             .terminal_entry()
             .get(b"xenl")
             .is_some_and(|v| v == b"yes");
-        // zsh pads to the left for a width below 0, as without a terminal.
-        let fill = columns.abs_diff(width + usize::from(!late));
+        let fill = columns.saturating_sub(width + usize::from(!late));
         Some(format!("{mark}{:fill$}\r{:width$}\r", "", ""))
     }
     pub(super) fn prompts(

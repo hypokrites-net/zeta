@@ -72,13 +72,13 @@ fn prompts_are_on_the_standard_error() {
             "1:<if>1:",
         ),
         ("", "read x\nword\nprint $x\n", 0, "word\n", "1:1:1:"),
-        // The mark of PROMPT_SP, for a terminal without a width.
+        // The suites of zsh want the mark of PROMPT_SP on a terminal only.
         (
             "setopt promptsp",
             "print -n a |\ncat\n",
             0,
             "a",
-            "%  \r \r1:<pipe>%  \r \r1:",
+            "1:<pipe>1:",
         ),
     ] {
         let expected = (status, out.to_owned(), err.to_owned());

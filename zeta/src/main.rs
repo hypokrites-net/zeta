@@ -90,7 +90,9 @@ fn read_lines(session: &mut zeta_exec::Interactive) -> io::Result<()> {
                 }
                 return result;
             }
-            session.cooked_partial_line()?;
+            if terminal {
+                session.cooked_partial_line()?;
+            }
             session.cooked_precmd();
             if session.exited() {
                 break;
