@@ -591,16 +591,17 @@ fn consume(frames: &mut Vec<Frame>, mut n: usize) -> bool {
 
 impl Cursor {
     fn context(&self) -> Context {
+        let command = match self.for_header {
+            // `for x (...)` and `for ((...))` have their parentheses here.
+            ForHeader::Names => true,
+            ForHeader::None | ForHeader::Line => {
+                self.command && !self.repeat_count && !self.case_hides_command()
+            }
+            ForHeader::Words | ForHeader::List => false,
+        };
         if self.taking_target && self.heredoc_tabs.is_some() {
             Context::Delimiter
-        } else if !self.taking_target && matches!(self.for_header, ForHeader::Names) {
-            Context::Command
-        } else if self.command
-            && !self.taking_target
-            && matches!(self.for_header, ForHeader::None | ForHeader::Line)
-            && !self.repeat_count
-            && !self.case_hides_command()
-        {
+        } else if command && !self.taking_target {
             Context::Command
         } else {
             Context::Argument
