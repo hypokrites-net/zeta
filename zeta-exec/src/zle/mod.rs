@@ -2005,6 +2005,8 @@ impl Shell<'_> {
         let e = self.editor.as_mut().unwrap();
         e.dispatch = dispatch;
         e.within = outside;
+        // It ended these keys, not the line around them.
+        e.eof_refused = false;
         e.key_ran = true;
         e.base = base.or_else(|| Some(e.line.clone()));
         if decoder.queued() > 0 {
@@ -3052,15 +3054,15 @@ fn perform<T: Terminal>(
     }
     let repeat_change =
         w.trim_start_matches('.') == "vi-repeat-change" && !shell.widgets.contains_key(&w);
-    // A widget of the user's own answers the end-of-file key itself.
+    // Under IGNORE_EOF a widget of the user's own answers the end-of-file key.
     let user = shell.widgets.contains_key(&w);
     let hint = shell.exit_hint();
     let option = shell.options.contains("ignoreeof");
     let e = shell.editor.as_mut().unwrap();
     let vared = e.vared_prompts.is_some();
     let ignores = if vared { e.ignore_eof } else { option };
-    // At the second prompt the key is one like any other.
-    if e.line.text.is_empty() && e.prebuffer.is_empty() {
+    // At the second prompt and in a search the key is one like any other.
+    if e.line.text.is_empty() && e.prebuffer.is_empty() && searched.is_none() {
         if ignores {
             if !vared && !user && e.keys == [4] {
                 e.message = hint.into();
@@ -3070,9 +3072,9 @@ fn perform<T: Terminal>(
                 bell(t)?;
                 return Ok(true);
             }
-        } else if e.keys.last() == Some(&4) && e.operator.is_none() && searched.is_none() {
+        } else if e.keys.last() == Some(&4) && e.operator.is_none() {
             // It ends the line whatever it is bound to, also as the last of
-            // several keys, but not when an operator or a search reads it.
+            // several keys, but not when an operator reads it.
             e.result = Outcome::Eof;
             return Ok(true);
         }

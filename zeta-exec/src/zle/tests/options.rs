@@ -120,6 +120,16 @@ fn ignore_eof_answers_with_a_message_until_the_tenth_time() {
     s.edit(&mut t).unwrap();
     assert!(!String::from_utf8_lossy(&t.output).contains(hint));
     assert_eq!(output(&s, 1), "x".repeat(12));
+    // Refused in a recursive edit, it leaves the line around that alone: the
+    // end of the terminal's input then ends the shell at once.
+    let mut s = session();
+    let edit = "setopt ignoreeof; own() { zle recursive-edit }; zle -N own; bindkey '^T' own";
+    eval(&mut s, edit);
+    let mut t = Scripted::default();
+    t.keys(b"\x14\x04");
+    s.edit(&mut t).unwrap();
+    assert!(String::from_utf8_lossy(&t.output).contains(hint));
+    assert_eq!(t.entries, 1);
     // `vared` does not heed the option.
     for (allow_eof, keys, value) in [(true, "\x04", None), (false, "\x04a\r", Some(&b"a"[..]))] {
         let mut s = session();

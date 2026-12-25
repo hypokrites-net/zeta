@@ -125,6 +125,31 @@
 > ^F
 = snap history-incremental-search-backward main () $'' 0 0
 
+# accept-line in a search with IGNORE_EOF, twelve times
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; bindkey '^D' accept-line
+> ^R^D^R^D^R^D^R^D^R^D^R^D^R^D^R^D^R^D^R^D^R^D^R^D
+> ^F
+= snap history-incremental-search-backward main () $'' 0 0
+
+# accept-line for the name of a widget
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' accept-line
+> \exown^D
+= bye
+
+# accept-line for the name of a widget with IGNORE_EOF
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; bindkey '^D' accept-line
+> \exbeginning-of-line^D
+> ^F
+= snap beginning-of-line main () $'' 0 0
+
+# a recursive edit with IGNORE_EOF
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; rec() { zle recursive-edit; note "rec $?" }; zle -N rec; bindkey '^T' rec
+> ^T
+> ^D
+= rec 0
+> ^F
+= snap rec main () $'' 0 0
+
 # an operator that a widget calls
 : bindkey -v; zshexit() { note bye }; LISTMAX=100000; own() { zle vi-delete; note "own $?" }; zle -N own; bindkey -a '^T' own
 > \e
