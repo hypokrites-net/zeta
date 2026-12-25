@@ -6782,15 +6782,21 @@ impl Shell<'_> {
         } else {
             None
         };
+        let interactive = self.options.contains_id(opt!("interactive"));
+        let own = fds.get(&0).and_then(Option::as_deref);
+        let at_terminal = own.is_some_and(std::io::IsTerminal::is_terminal);
         if let Some(prompt) = prompt
-            && (count.is_some()
-                || self.options.contains_id(opt!("interactive"))
-                || fds
-                    .get(&0)
-                    .and_then(Option::as_deref)
-                    .is_some_and(std::io::IsTerminal::is_terminal))
+            && (count.is_some() || interactive || at_terminal)
         {
-            platform::file(fds, 2)?.write_all(prompt)?;
+            // zsh asks on the terminal that the answer comes from (its
+            // `shout`), so an error stream that leads elsewhere, as in
+            // `compinit 2>/dev/null`, does not hide the question.
+            let asked = terminal
+                .as_ref()
+                .or_else(|| own.filter(|_| interactive && at_terminal && !edits));
+            if !asked.is_some_and(|input| platform::ask_on_terminal(input, prompt)) {
+                platform::file(fds, 2)?.write_all(prompt)?;
+            }
         }
         if let Some(value) = wait {
             let seconds = match value {

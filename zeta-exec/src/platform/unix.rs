@@ -2121,6 +2121,16 @@ pub(crate) fn terminal_input() -> Option<File> {
     tty.ok()
 }
 
+/// Writes a question to the terminal that `input` reads from. A terminal is
+/// open both ways as a rule, and zsh writes to its own like this; one that is
+/// open for reading only is the terminal of the session.
+pub(crate) fn ask_on_terminal(mut input: &File, question: &[u8]) -> bool {
+    use std::io::Write;
+    let session = || File::options().write(true).open("/dev/tty");
+    input.write_all(question).is_ok()
+        || session().is_ok_and(|mut terminal| terminal.write_all(question).is_ok())
+}
+
 /// A terminal that gives keys at once or does not show them, until dropped.
 pub(crate) struct KeyInput(File, TerminalModes);
 

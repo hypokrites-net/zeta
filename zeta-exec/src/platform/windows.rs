@@ -2056,6 +2056,20 @@ pub(crate) fn terminal_input() -> Option<File> {
     console.ok()
 }
 
+/// Writes a question on the screen of the console that `input` reads from.
+/// False where `input` is no console: a terminal made of pipes shows only
+/// what the descriptors get.
+pub(crate) fn ask_on_terminal(input: &File, question: &[u8]) -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+    let mut mode = 0;
+    // SAFETY: the file owns the handle and mode is writable.
+    if unsafe { GetConsoleMode(input.as_raw_handle(), &mut mode) } == 0 {
+        return false;
+    }
+    let screen = File::options().write(true).open("CONOUT$");
+    screen.is_ok_and(|mut screen| screen.write_all(question).is_ok())
+}
+
 /// A console that gives keys at once or does not show them, until dropped.
 pub(crate) struct KeyInput(File, u32);
 

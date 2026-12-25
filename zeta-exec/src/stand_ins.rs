@@ -45,6 +45,26 @@ impl Shell<'_> {
         }))
     }
 
+    /// For the end of `compdump`, while its parameters are still there. It
+    /// writes the new dump under a name that ends in the host and the process
+    /// and moves that over the old dump as its last step. Windows refuses the
+    /// move while another program has the old dump open, whichever `mv` it is.
+    /// The old dump stays then. The new file must not: every start would
+    /// leave one more.
+    #[cfg(windows)]
+    pub(super) fn drop_unmoved_dump(&mut self) {
+        let mut text = |name| self.get(name).map(crate::Data::scalar).unwrap_or_default();
+        let (file, host, process) = (text("_d_file"), text("HOST"), text("$"));
+        let ending = [b".", &*host, b".", &*process].concat();
+        // An old `compdump` wrote into the dump itself.
+        if file.len() > ending.len()
+            && file.ends_with(&ending)
+            && let Ok(name) = word::native(&file)
+        {
+            let _ = fs::remove_file(self.locate(Path::new(name)));
+        }
+    }
+
     /// Whether the innermost function comes from a folder that zeta found.
     fn in_function_of_zsh(&self) -> bool {
         let frame = self.callstack.iter().rev().find(|frame| frame.function);
