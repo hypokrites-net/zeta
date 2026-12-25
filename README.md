@@ -18,7 +18,7 @@ suite passes when each of its cases gives what zsh expects.
 | | Suites passed | Cases as expected | Cases that differ | Cases that cannot apply | Cases not run |
 |---|---:|---:|---:|---:|---:|
 | Linux | 71 of 81 | 2,793 | 82 | 0 | 12 |
-| Windows | 64 of 81 | 2,750 | 112 | 14 | 11 |
+| Windows | 64 of 81 | 2,752 | 110 | 14 | 11 |
 
 All cases that differ but one ask for something newer than zsh 5.9.3. On Windows 28 of them, about the shape of the
 cursor and marks around the prompt, pass on Linux. [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) has the numbers of

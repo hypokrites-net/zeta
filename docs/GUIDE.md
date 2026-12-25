@@ -228,7 +228,7 @@ zeta changes the `settings.json` of every Windows Terminal it finds (from the St
 - **`function definition file not found`:** look at `print -l $fpath`. If it is empty, zeta found no functions or refused the folder; an interactive shell says why. On Linux `chmod -R go-w` helps, on the whole folder that you cloned or installed, for the folders above the functions count too. If it is not empty, the function may be one of [the few that are left out](../functions/README.md#what-is-left-out), or its plugin is not loaded.
 - **History will not save on Windows:** check that `HISTFILE` is owned by your user account, not `Administrators`.
 - **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to read lines without the editor. For odd characters around the prompt there is [a line for `.zshrc`](COMPATIBILITY.md#different-on-purpose). On Windows, `zpty -df NAME` ends a program started with `zpty` that hangs.
-- **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to print the number of file parses on exit, or load `zsh/zprof` (`zprof`) to profile shell functions.
+- **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to see at the end how often text of files was parsed, or load `zsh/zprof` (`zprof`) to profile shell functions.
 - **Going back:** run `zeta --revert-default`. Without zeta: on Linux `chsh -s` with your old shell, for example
   `chsh -s /bin/bash`; its name is in `~/.local/state/zeta/default-shell`. On Windows choose another default profile in the
   settings of Windows Terminal, or put `settings.json.zeta-backup` back.

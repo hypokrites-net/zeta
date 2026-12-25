@@ -18,8 +18,8 @@ in WSL 2 and on Windows 11.
 | Suites that differ | 9 | 9 |
 | Suites whose other cases cannot apply | 0 | 7 |
 | Suites not run, for they need root | 1 | 1 |
-| Cases as zsh expects | 2,793 | 2,750 |
-| Cases that differ | 82 | 112 |
+| Cases as zsh expects | 2,793 | 2,752 |
+| Cases that differ | 82 | 110 |
 | Cases that cannot apply on Windows | | 14 |
 | Cases not run | 12 | 11 |
 
@@ -42,7 +42,7 @@ The numbers in the columns Linux and Windows are the cases as zsh expects.
 | A08time | 16 | all | all |  |
 | A09zwc | 2 | all | all |  |
 | B01cd | 7 | all | all |  |
-| B02typeset | 98 | 86 | 84 | newer than 5.9.3: which parameters a local one hides; Windows: two more cases, both about `EUID` |
+| B02typeset | 98 | 86 | 86 | newer than 5.9.3: which parameters a local one hides |
 | B03print | 66 | all | all |  |
 | B04read | 18 | all | all |  |
 | B05eval | 4 | all | all |  |

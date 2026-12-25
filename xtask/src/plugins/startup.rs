@@ -180,27 +180,30 @@ source "$ZETA_PLUGIN_DIR/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.
 print registered
 "#;
 
-fn parse_stat(stderr: &[u8], warm: bool) -> io::Result<u64> {
+/// The count of a start. After a `cold` one the cache has to spare most of it:
+/// only commands with a word that is an alias are parsed again.
+fn parse_stat(stderr: &[u8], cold: Option<u64>) -> io::Result<u64> {
     let count = std::str::from_utf8(stderr)
         .ok()
         .and_then(|s| s.trim_end().strip_prefix("zeta: file_parses="))
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("missing parse count or unexpected diagnostics"))?;
-    if (warm && count != 0) || (!warm && count < 5) {
+    if cold.map_or(count < 5, |cold| count >= cold) {
         return Err(io::Error::other(format!(
-            "unexpected file_parses={count} (warm={warm})"
+            "unexpected file_parses={count} (cold start: {cold:?})"
         )));
     }
     Ok(count)
 }
 
 #[test]
-fn benchmark_requires_cold_parses_and_zero_warm_parses() {
-    assert_eq!(parse_stat(b"zeta: file_parses=5\n", false).unwrap(), 5);
-    assert_eq!(parse_stat(b"zeta: file_parses=0\r\n", true).unwrap(), 0);
-    assert!(parse_stat(b"zeta: file_parses=1\n", true).is_err());
-    assert!(parse_stat(b"zeta: file_parses=0\n", false).is_err());
-    assert!(parse_stat(b"", true).is_err());
+fn benchmark_requires_cold_parses_and_fewer_warm_parses() {
+    assert_eq!(parse_stat(b"zeta: file_parses=5\n", None).unwrap(), 5);
+    assert_eq!(parse_stat(b"zeta: file_parses=0\r\n", Some(5)).unwrap(), 0);
+    assert_eq!(parse_stat(b"zeta: file_parses=4\n", Some(5)).unwrap(), 4);
+    assert!(parse_stat(b"zeta: file_parses=5\n", Some(5)).is_err());
+    assert!(parse_stat(b"zeta: file_parses=0\n", None).is_err());
+    assert!(parse_stat(b"", Some(5)).is_err());
 }
 
 pub(crate) fn bench() -> io::Result<bool> {
@@ -237,7 +240,7 @@ pub(crate) fn bench() -> io::Result<bool> {
                     &out.stderr,
                 )));
             }
-            let count = parse_stat(&out.stderr, index == 1)?;
+            let count = parse_stat(&out.stderr, counts[0].filter(|_| index == 1))?;
             if *counts[index].get_or_insert(count) != count {
                 return Err(io::Error::other("parse count changed"));
             }
