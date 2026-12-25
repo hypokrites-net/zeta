@@ -4,7 +4,7 @@
 /// compile cache: MAJOR.MINOR.SUB.REVISION and `a` for an alpha. An odd SUB is
 /// development, an even one a release; REVISION counts the builds. Cargo writes
 /// the same build as `1.0.1-alpha.5`.
-pub const PUBLIC_BUILD: &str = "1.0.1.5a";
+pub const PUBLIC_BUILD: &str = "1.0.1.6a";
 
 /// The zsh release zeta follows, for plugins and scripts. Not zeta's own.
 pub const ZSH_VERSION: &str = "5.9.3";
