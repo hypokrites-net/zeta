@@ -758,3 +758,98 @@
 = axbxcxdx|0|vi-delete
 = |0|vi-delete
 = |0|vi-rev-repeat-find
+
+# hooks leave the status alone
+: bindkey -v; h() { note "$?" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h; f() { return $1 }; for w i in line-init 3 keymap-select 4 line-pre-redraw 5 isearch-update 6 isearch-exit 7 history-line-set 8; do functions[zle-$w]="f $i"; zle -N zle-$w; done; bindkey '^R' history-incremental-search-backward; bindkey '^X' up-history; bindkey '^Y' accept-line; k() { f 9; zle -K vicmd; note "$?"; f 9; HISTNO=1; note "$?"; f 9; zle up-history; note $? }; zle -N k; bindkey '^O' k
+> ^T
+> a^T
+> \e
+> ^T
+> i^T
+> ^Rpr
+> ^[
+> ^T
+> i^X^T
+> ^O
+> i^Uf 2^Y
+> ^T
+> b^T
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 0
+= 127
+= 127
+
+# a hook searches during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; bindkey '^R' history-incremental-search-backward; zle-isearch-update() { note "u $LASTSEARCH $BUFFER"; if (( ! n++ )); then zle history-incremental-search-backward one; note "in $? $BUFFER"; fi }; zle -N zle-isearch-update; bindkey -M isearch '^X' accept-search
+> ^R
+> ^G
+> e
+> ^R
+> ^X
+= u  
+= u  
+= u  echo two
+= u  echo one
+= u  echo one
+= in 3 
+= u  print three
+= u  print three
+
+# lines above and below for an operator
+: bindkey -v; h() { note "${(qqqq)BUFFER}|$CURSOR|${(qqqq)CUTBUFFER}|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER=$'  ab cd\n    ef gh\n ij kl'; CURSOR=${NUMERIC:-0}; CUTBUFFER=; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> ^X
+> 14^X
+> y-^T
+> 14^X
+> d-^T
+> 5^X
+> y+^T
+> 5^X
+> d+^T
+> 14^X
+> >-^T
+= $'  ab cd\n    ef gh\n ij kl'|2|$'  ab cd\n    ef gh'|vi-yank
+= $' ij kl'|1|$'  ab cd\n    ef gh'|vi-delete
+= $'  ab cd\n    ef gh\n ij kl'|5|$'  ab cd\n    ef gh'|vi-yank
+= $' ij kl'|1|$'  ab cd\n    ef gh'|vi-delete
+= $'\t  ab cd\n\t    ef gh\n ij kl'|3|$''|vi-indent
+
+# r and f with keys of insert mode
+: bindkey -v; h() { note "${(qqqq)BUFFER}|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; bindkey '^T' h
+: t() { BUFFER=$'ab\ecdxe\efgh'; CURSOR=${NUMERIC:-0}; [[ $KEYMAP == vicmd ]] || zle vi-cmd-mode }; zle -N t; bindkey -a '^X' t; bindkey '^X' t
+> ^X
+> 3^X
+> r^M^T
+> 1^X
+> 3r^M^T
+> ^X
+> f^V^[^T
+> ^X
+> 2f^V^[^T
+> ^X
+> r^V^[^T
+> ^X
+> t^V^[^T
+> ^X
+> fx^T
+> ^X
+> f^[^T
+> ^X
+> r^[^T
+= $'ab\033\ndxe\033fgh'|4|vi-replace-chars
+= $'a\ndxe\033fgh'|2|vi-replace-chars
+= $'ab\033cdxe\033fgh'|2|vi-find-next-char
+= $'ab\033cdxe\033fgh'|7|vi-find-next-char
+= $'\033b\033cdxe\033fgh'|0|vi-replace-chars
+= $'ab\033cdxe\033fgh'|1|vi-find-next-char-skip
+= $'ab\033cdxe\033fgh'|5|vi-find-next-char
+= $'ab\033cdxe\033fgh'|0|vi-find-next-char
+= $'ab\033cdxe\033fgh'|0|vi-replace-chars

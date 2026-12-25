@@ -400,9 +400,7 @@ impl Editor {
         // $PREDISPLAY stands before the line, and `P` counts from its start.
         let before = self.predisplay.chars().count();
         for region in &mut regions {
-            if region.first() == Some(&b'P') {
-                region.remove(0);
-            } else if before > 0
+            if before > 0
                 && let Ok(text) = std::str::from_utf8(region)
                 && let Some((start, rest)) = text.split_once(' ')
                 && let Some((end, rest)) = rest.split_once(' ')

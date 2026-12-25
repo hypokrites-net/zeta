@@ -133,7 +133,6 @@ impl Shell<'_> {
         if let Err(error) = self.with_refresh_input(run, term, paint, input) {
             self.report(error, fds, None);
         }
-        self.forget_error();
     }
 
     /// Run what may call hooks in the middle, with the terminal lent if there
@@ -157,7 +156,6 @@ impl Shell<'_> {
         if let Err(error) = self.with_refresh_input(run, term, paint, input) {
             self.report(error, fds, None);
         }
-        self.forget_error();
         result
     }
 
