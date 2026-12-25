@@ -14,7 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CASES: &str = include_str!("editor_input_5_9_3.txt");
+/// `end_of_file_5_9.txt`, what ^D does on an empty line, was recorded with
+/// zsh 5.9.
+const CASES: &str = concat!(
+    include_str!("editor_input_5_9_3.txt"),
+    "\n",
+    include_str!("end_of_file_5_9.txt")
+);
 const COMMON: &str = r#"
 unsetopt beep listbeep; PS1='' PS2='' RPS1='' HISTSIZE=100 KEYTIMEOUT=2
 OUT=$PWD/out
@@ -66,6 +72,7 @@ fn answer(block: &str) -> io::Result<String> {
         while read(name).lines().count() < count && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
+        read(name).lines().count() >= count
     };
     let (_running, gone) = mpsc::channel::<()>();
     let ended = zeta_exec::drive_pty_with_args(
@@ -94,7 +101,10 @@ fn answer(block: &str) -> io::Result<String> {
             for line in block.lines() {
                 if line.starts_with("= ") {
                     expected += 1;
-                    lines("out", expected);
+                    if !lines("out", expected) {
+                        // The rest would be waited for as long.
+                        break;
+                    }
                 } else if let Some(time) = line.strip_prefix("> sleep ") {
                     std::thread::sleep(Duration::from_secs_f64(time.parse().unwrap()));
                 } else if let Some(keys) = line.strip_prefix("> ") {

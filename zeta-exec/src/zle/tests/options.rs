@@ -110,6 +110,47 @@ fn ignore_eof_answers_with_a_message_until_the_tenth_time() {
     // A widget of the user's own gets the key.
     let own = "setopt ignoreeof; own() { zle -U x }; zle -N own; bindkey '^D' own";
     assert_eq!(count(own, "\x04").0, 0);
+    // Also under the name of the builtin that it calls, and as often as it comes.
+    let wrapped = "setopt ignoreeof; own() { zle .list-choices; print -n x }
+        zle -N delete-char-or-list own; LISTMAX=100000";
+    let mut s = session();
+    eval(&mut s, wrapped);
+    let mut t = Scripted::default();
+    t.keys(keys(12).as_bytes());
+    s.edit(&mut t).unwrap();
+    assert!(!String::from_utf8_lossy(&t.output).contains(hint));
+    assert_eq!(output(&s, 1), "x".repeat(12));
+    // Refused in a recursive edit, it leaves the line around that alone: the
+    // end of the terminal's input then ends the shell at once.
+    let mut s = session();
+    let edit = "setopt ignoreeof; own() { zle recursive-edit }; zle -N own; bindkey '^T' own";
+    eval(&mut s, edit);
+    let mut t = Scripted::default();
+    t.keys(b"\x14\x04");
+    s.edit(&mut t).unwrap();
+    assert!(String::from_utf8_lossy(&t.output).contains(hint));
+    assert_eq!(t.entries, 1);
+    // `vared` does not heed the option.
+    for (allow_eof, keys, value) in [(true, "\x04", None), (false, "\x04a\r", Some(&b"a"[..]))] {
+        let mut s = session();
+        eval(&mut s, "setopt ignoreeof; bindkey '^D' beginning-of-line");
+        let edit = VaredEdit {
+            name: b"",
+            allow_eof,
+            allow_history: false,
+            prompt: None,
+            rprompt: None,
+            init_map: None,
+            vicmd_map: None,
+            init_widget: None,
+            finish_widget: None,
+        };
+        let mut t = Scripted::default();
+        t.keys(keys.as_bytes());
+        let got = s.shell.vared_edit(b"", &edit, &s.fds, &mut t).unwrap();
+        assert_eq!(got.as_deref(), value);
+        assert!(!String::from_utf8_lossy(&t.output).contains(hint));
+    }
     let login = "setopt ignoreeof; unsetopt promptsp";
     let mut s = session();
     eval(&mut s, login);

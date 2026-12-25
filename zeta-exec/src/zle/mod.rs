@@ -2005,6 +2005,8 @@ impl Shell<'_> {
         let e = self.editor.as_mut().unwrap();
         e.dispatch = dispatch;
         e.within = outside;
+        // It ended these keys, not the line around them.
+        e.eof_refused = false;
         e.key_ran = true;
         e.base = base.or_else(|| Some(e.line.clone()));
         if decoder.queued() > 0 {
@@ -3052,32 +3054,30 @@ fn perform<T: Terminal>(
     }
     let repeat_change =
         w.trim_start_matches('.') == "vi-repeat-change" && !shell.widgets.contains_key(&w);
-    // A widget of the user's own answers the end-of-file key itself.
+    // Under IGNORE_EOF a widget of the user's own answers the end-of-file key.
     let user = shell.widgets.contains_key(&w);
-    let eof_hint = (shell.options.contains("ignoreeof") && !user).then(|| shell.exit_hint());
+    let hint = shell.exit_hint();
+    let option = shell.options.contains("ignoreeof");
     let e = shell.editor.as_mut().unwrap();
-    if e.keys == [4]
-        && e.line.text.is_empty()
-        && e.prebuffer.is_empty()
-        && !e.ignore_eof
-        && let Some(hint) = eof_hint
-    {
-        e.message = hint.into();
-        e.eof_refused = true;
-        e.result = Outcome::Eof;
-        bell(t)?;
-        return Ok(true);
-    }
-    // At the second prompt the key is one like any other.
-    if e.keys == [4]
-        && e.line.text.is_empty()
-        && e.prebuffer.is_empty()
-        && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
-    {
-        if !e.ignore_eof {
+    let vared = e.vared_prompts.is_some();
+    let ignores = if vared { e.ignore_eof } else { option };
+    // At the second prompt and in a search the key is one like any other.
+    if e.line.text.is_empty() && e.prebuffer.is_empty() && searched.is_none() {
+        if ignores {
+            if !vared && !user && e.keys == [4] {
+                e.message = hint.into();
+                e.eof_refused = true;
+                e.result = Outcome::Eof;
+                e.last = e.operator.take().map_or(w, |operator| operator.widget);
+                bell(t)?;
+                return Ok(true);
+            }
+        } else if e.keys.last() == Some(&4) && e.operator.is_none() {
+            // It ends the line whatever it is bound to, also as the last of
+            // several keys, but not when an operator reads it.
             e.result = Outcome::Eof;
+            return Ok(true);
         }
-        return Ok(true);
     }
     let old = e.line.clone();
     e.base = Some(old.clone());

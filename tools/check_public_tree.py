@@ -7,6 +7,7 @@ that names a commit there is one of ours. Each find is a line
 `file:line: kind: text`. The exit status is 1 when there is any.
 """
 
+import os
 import pathlib
 import re
 import subprocess
@@ -14,6 +15,14 @@ import sys
 import urllib.parse
 
 LIMIT = 1_000_000
+
+
+def own_names():
+    """The name of this account and of its home folder, asked of the system: none is written here."""
+    names = {os.environ.get("USERNAME", ""), os.environ.get("USER", ""), pathlib.Path.home().name}
+    shared = {"root", "user", "runner", "runneradmin", "admin", "administrator"}
+    return sorted(re.escape(n) for n in names if len(n) > 2 and n.lower() not in shared)
+
 
 # Kind, what it looks like. zsh's own suites are named D04parameter and the like:
 # a word goes on behind the number there, so \b does not match.
@@ -28,7 +37,7 @@ WORDS = [
         ),
     ),
     ("home folder", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+[\w.-]+|/mnt/[a-z]/Users/[\w.-]+|/home/[\w.-]+|\bOneDrive\b", re.I)),
-    ("user name", re.compile(r"ciara|pcxmac|300025796", re.I)),
+    ("user name", re.compile("|".join(["pcxmac", "300025796", *own_names()]), re.I)),
     # Zeta is under the BSD 3-Clause licence.
     ("header with another licence", re.compile(r"SPDX-License-Identifier: *(?!BSD-3-Clause\b)[\w(]\S*")),
     ("link to a private repository", re.compile(r"github\.com[/:]+pcxmac-dev/[\w.-]*", re.I)),
