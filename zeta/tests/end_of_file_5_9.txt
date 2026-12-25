@@ -1,0 +1,191 @@
+# IGNORE_EOF and a wrapped builtin, twelve times
+: bindkey -e; zshexit() { note bye }; LISTMAX=100000; setopt ignoreeof
+: orig() { zle .delete-char-or-list }; zle -N orig; bound() { zle orig -- $@; note "out $?" }; zle -N delete-char-or-list bound
+> ^D
+= out 0
+> ^D^D^D^D^D^D^D^D^D^D^D
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+= out 0
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# IGNORE_EOF and a wrapped completion widget
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; comp() { note comp }; zle -C orig .delete-char-or-list comp
+: bound() { zle orig -- $@; note "out $?" }; zle -N delete-char-or-list bound
+> ^D
+= comp
+= out 1
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# IGNORE_EOF and another wrapped widget
+: bindkey -v; zshexit() { note bye }; LISTMAX=100000; setopt ignoreeof; bound() { zle .list-choices; note "out $?" }; zle -N list-choices bound
+> ^D
+= out 0
+> ^F
+= snap list-choices main () $'' 0 0
+
+# IGNORE_EOF and a completion widget
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; comp() { note comp }; zle -C delete-char-or-list .delete-char-or-list comp
+> ^D
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# IGNORE_EOF and a widget on two keys
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof; own() { note own }; zle -N own; bindkey '^T^D' own
+> ^T^D
+= own
+> ^F
+= snap own main () $'' 0 0
+
+# IGNORE_EOF and an operator
+: bindkey -v; zshexit() { note bye }; setopt ignoreeof
+> \e
+> d
+> ^D
+> ^F
+= snap vi-delete main () $'' 0 0
+
+# IGNORE_EOF, nine times and once more
+: bindkey -e; zshexit() { note bye }; setopt ignoreeof
+> ^D^D^D^D^D^D^D^D^D
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+> ^D
+= bye
+
+# a wrapped builtin
+: bindkey -e; zshexit() { note bye }; bound() { zle .delete-char-or-list; note "out $?" }; zle -N delete-char-or-list bound
+> ^D
+= bye
+
+# a widget of another name
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' own
+> ^D
+= bye
+
+# another builtin
+: bindkey -e; zshexit() { note bye }; bindkey '^D' beginning-of-line
+> ^D
+= bye
+
+# a key without a binding
+: bindkey -e; zshexit() { note bye }; bindkey -r '^D'
+> ^D
+= bye
+
+# a string
+: bindkey -e; zshexit() { note bye }; bindkey -s '^D' x
+> ^D
+> ^F
+= snap self-insert main () $'x' 1 0
+
+# the last one of two keys
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^T^D' own
+> ^T^D
+= bye
+
+# after an argument
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' own
+> \e3^D
+= bye
+
+# after a search
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' own
+> ^R
+> ^D
+= bye
+
+# from a widget
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; push() { zle -U $'\x04' }; zle -N push; bindkey '^T' push '^D' own
+> ^T
+= bye
+
+# a wrapped builtin on another key
+: bindkey -e; zshexit() { note bye }; LISTMAX=100000; bound() { zle .delete-char-or-list; note "out $?" }; zle -N delete-char-or-list bound; bindkey '^T' delete-char-or-list
+> ^T
+= out 0
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# an operator
+: bindkey -v; zshexit() { note bye }; LISTMAX=100000
+> \e
+> d
+> ^D
+> sleep 0.5
+> ^F
+= snap vi-delete vicmd () $'' 0 0
+
+# a widget that reads a key
+: bindkey -e; zshexit() { note bye }; own() { local k; read -k k; note "own ${(q)k}" }; zle -N own; bindkey '^T' own
+> ^T
+> ^D
+= own $'\004'
+> ^F
+= snap own main () $'' 0 0
+
+# the second prompt
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; bindkey '^D' own
+> {^M
+> ^D
+= own
+> ^F
+= snap own main () $'' 0 0
+
+# a recursive edit
+: bindkey -e; zshexit() { note bye }; own() { note own }; zle -N own; rec() { zle recursive-edit; note "rec $?" }; zle -N rec; bindkey '^T' rec '^D' own
+> ^T
+> ^D
+= rec 0
+> ^F
+= snap rec main () $'' 0 0
+
+# vared
+: bindkey -e; zshexit() { note bye }; LISTMAX=100000; x=
+> vared x^M
+> ^D
+> sleep 0.5
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# vared with IGNORE_EOF
+: bindkey -e; zshexit() { note bye }; LISTMAX=100000; x=; setopt ignoreeof
+> vared x^M
+> ^D
+> sleep 0.5
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# vared and a wrapped builtin
+: bindkey -e; zshexit() { note bye }; LISTMAX=100000; x=; bound() { zle .delete-char-or-list; note "out $?" }; zle -N delete-char-or-list bound
+> vared x^M
+> ^D
+= out 0
+> ^F
+= snap delete-char-or-list main () $'' 0 0
+
+# vared -e and a widget
+: bindkey -e; zshexit() { note bye }; x=; own() { note own }; zle -N own; bindkey '^D' own
+> vared -e x; note "st $?"^M
+> ^D
+= st 1
+> ^F
+= snap accept-line main () $'' 0 0
+
+# vared -e and a widget with IGNORE_EOF
+: bindkey -e; zshexit() { note bye }; x=; setopt ignoreeof; own() { note own }; zle -N own; bindkey '^D' own
+> vared -e x; note "st $?"^M
+> ^D
+= st 1
+> ^F
+= snap accept-line main () $'' 0 0

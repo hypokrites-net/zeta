@@ -14,7 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CASES: &str = include_str!("editor_input_5_9_3.txt");
+/// `end_of_file_5_9.txt`, what ^D does on an empty line, was recorded with
+/// zsh 5.9.
+const CASES: &str = concat!(
+    include_str!("editor_input_5_9_3.txt"),
+    "\n",
+    include_str!("end_of_file_5_9.txt")
+);
 const COMMON: &str = r#"
 unsetopt beep listbeep; PS1='' PS2='' RPS1='' HISTSIZE=100 KEYTIMEOUT=2
 OUT=$PWD/out
