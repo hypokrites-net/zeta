@@ -1366,34 +1366,33 @@ impl std::fmt::Display for Tally {
 pub(super) struct TallyCounts {
     pub(super) matched: usize,
     pub(super) cases: usize,
+    pub(super) xpassed: usize,
     pub(super) unstarted: usize,
 }
 
 pub(super) fn tally_counts(line: &str) -> Option<TallyCounts> {
+    const PARTS: [&str; 5] = [
+        "failed",
+        "xpassed",
+        "skipped",
+        "not started",
+        "not applicable",
+    ];
     let (matched, rest) = line.split_once('/')?;
     let (cases, rest) = rest.split_once(" cases matched, ")?;
-    let mut unstarted = None;
+    let mut counts = [None; 5];
     for (n, part) in rest.split(", ").enumerate() {
         let (count, what) = part.split_once(' ')?;
-        let count = count.parse::<usize>().ok()?;
-        let expected = [
-            "failed",
-            "xpassed",
-            "skipped",
-            "not started",
-            "not applicable",
-        ];
-        if expected.get(n) != Some(&what) {
+        if PARTS.get(n) != Some(&what) {
             return None;
         }
-        if what == "not started" {
-            unstarted = Some(count);
-        }
+        counts[n] = Some(count.parse::<usize>().ok()?);
     }
     Some(TallyCounts {
         matched: matched.parse().ok()?,
         cases: cases.parse().ok()?,
-        unstarted: unstarted?,
+        xpassed: counts[1]?,
+        unstarted: counts[3]?,
     })
 }
 
@@ -1411,6 +1410,7 @@ fn a_tally_is_read_back_from_its_line() {
     let counts = TallyCounts {
         matched: 17,
         cases: 26,
+        xpassed: 1,
         unstarted: 5,
     };
     assert_eq!(tally_counts(&tally.to_string()), Some(counts));

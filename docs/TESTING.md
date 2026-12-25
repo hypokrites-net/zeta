@@ -57,8 +57,8 @@ with more such cases it names the line and the figure to change and does not fai
 [COMPATIBILITY.md](COMPATIBILITY.md#zshs-test-suites) shows the same figures, and a test compares the two.
 
 `exec-corpus --suites A06assign,B01cd --recorded` takes these suites only, and a file after `--recorded` is read in
-place of the table. The suites that drive a terminal run one at a time, the others side by side. One of those that
-comes out worse runs once more alone, and that run counts.
+place of the table. The suites that drive a terminal run one at a time, the others side by side. A suite that comes
+out worse runs once more when the others have ended, alone, and that run counts.
 
 Some cases of `W01history` write to the terminal that the shell belongs to. Where there is none, as in a job of a build
 server, they fail. On Linux `script -q -e -c 'cargo run --locked -p xtask -- exec-corpus --recorded' /dev/null` gives

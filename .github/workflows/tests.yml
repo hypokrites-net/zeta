@@ -63,7 +63,8 @@ jobs:
         run: |
           r="$GITHUB_WORKSPACE/upstream"
           echo "ZETA_FPATH=$r/Functions/Misc;$r/Functions/VCS_Info;$r/Functions/VCS_Info/Backends;$r/Completion;$r/Completion/Base/Core;$r/Completion/Base/Utility" >> "$GITHUB_ENV"
-      # The later steps build nothing again that this one built.
+      # The steps share one build folder. Only `exec-corpus --recorded` builds
+      # zeta once more: as it is given out, without what the test tools add.
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       # On Linux the completion and job suites run in a zsh that drives zeta in
@@ -73,9 +74,10 @@ jobs:
       - if: runner.os == 'Linux'
         working-directory: upstream
         run: |
-          dpkg -s libncurses-dev >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends libncurses-dev
+          dpkg -s libncurses-dev >/dev/null 2>&1 ||
+            { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libncurses-dev; }
           ./Util/preconfig
-          ./configure --quiet --with-tcsetpgrp
+          ./configure --quiet
           make -j4 >/dev/null
           make MODDIR="$PWD/Test/Modules" install.modules >/dev/null
           echo "ZETA_ORACLE_ZSH=$PWD/Src/zsh" >> "$GITHUB_ENV"

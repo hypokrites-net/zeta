@@ -20,6 +20,7 @@ use std::{
     thread,
     time::Instant,
 };
+use terminal::TallyCounts;
 
 /// The table, from the root of the repository.
 pub(super) const TABLE: &str = "xtask/tests/suites.tsv";
@@ -80,8 +81,8 @@ fn rows(text: &str, name: &str, column: usize) -> io::Result<BTreeMap<String, Ro
 /// What one run of a suite gave.
 #[derive(Debug, PartialEq, Eq)]
 struct Run {
-    /// The cases as zsh expects and all cases, when the suite got as far as counting.
-    counts: Option<(usize, usize)>,
+    /// What the runner counted, when the suite got that far.
+    counts: Option<TallyCounts>,
     /// Why the suite did not get to its end, when it did not.
     unfinished: Option<String>,
 }
@@ -90,12 +91,16 @@ struct Run {
 fn measured(suite: &str, status: Option<i32>, stdout: &str, stderr: &str) -> Run {
     let prefix = format!("{suite} (zeta) ");
     let results = || stdout.lines().filter_map(|line| line.strip_prefix(&prefix));
-    let tally = results().filter_map(terminal::tally_counts).next_back();
-    // `Passed (exit status: 0)`, `NotApplicable(3) (exit code: 1)` and the like.
-    let outcome = results()
-        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
-        .filter_map(|rest| rest.split([' ', '(']).next())
-        .next_back();
+    let counts = results().filter_map(terminal::tally_counts).next_back();
+    // `Passed (exit status: 0)`, `NotApplicable(3) (exit code: 1)` and the like:
+    // the verdict of the runner, and in brackets how zsh's driver ended.
+    let end = results()
+        .rfind(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+        .and_then(|rest| {
+            let (verdict, driver) = rest.split_once(" (")?;
+            let verdict = verdict.split('(').next()?;
+            Some((verdict, driver.strip_suffix(')').unwrap_or(driver)))
+        });
     let unfinished = if stdout
         .lines()
         .any(|line| line.starts_with(&format!("{suite} FAILED (timeout)")))
@@ -108,63 +113,97 @@ fn measured(suite: &str, status: Option<i32>, stdout: &str, stderr: &str) -> Run
             last.unwrap_or("it printed no reason")
         ))
     } else {
-        match (tally, outcome) {
+        match (counts, end) {
             (None, _) | (_, None) => Some("it printed no result".to_owned()),
-            (Some(tally), Some(outcome)) if tally.unstarted > 0 && outcome != "Skipped" => {
-                Some(format!("{} cases were not started", tally.unstarted))
+            // After a case that differs the driver ends with 1 and nothing else.
+            (_, Some(("Failed", driver)))
+                if !matches!(driver, "exit status: 1" | "exit code: 1") =>
+            {
+                Some(format!("zsh's driver ended with {driver}"))
             }
-            (Some(tally), Some(outcome)) if tally.matched == tally.cases && outcome != "Passed" => {
-                Some(format!("the suite ended as {outcome} after its last case"))
+            (Some(counts), Some((verdict, _))) if counts.unstarted > 0 && verdict != "Skipped" => {
+                Some(format!("{} cases were not started", counts.unstarted))
+            }
+            (Some(counts), Some((verdict, _)))
+                if counts.matched == counts.cases && verdict != "Passed" =>
+            {
+                Some(format!("the suite ended as {verdict} after its last case"))
             }
             _ => None,
         }
     };
-    Run {
-        counts: tally.map(|tally| (tally.matched, tally.cases)),
-        unfinished,
-    }
+    Run { counts, unfinished }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 enum Verdict {
     Same(String),
     Better(String),
     Worse(String),
 }
 
+impl Verdict {
+    fn line(&self) -> &str {
+        let (Self::Same(line) | Self::Better(line) | Self::Worse(line)) = self;
+        line
+    }
+}
+
 /// Compares a run with the line of the suite. `table` and `column` say where
 /// that line is, for whoever has to change it.
 fn verdict(suite: &str, row: Option<&Row>, run: &Run, table: &str, column: &str) -> Verdict {
+    let unfinished = run.unfinished.as_deref();
+    let figures = run.counts.map(|counts| {
+        let mut text = format!(
+            "{} of {} cases as zsh expects",
+            counts.matched, counts.cases
+        );
+        if counts.xpassed > 0 {
+            text += &format!(
+                " ({} more where zsh expects a failure and there is none)",
+                counts.xpassed
+            );
+        }
+        text
+    });
     let Some(row) = row else {
-        return Verdict::Worse(format!("{suite}: not in {table}. Add a line for the suite"));
+        return Verdict::Worse(format!(
+            "{suite}: no line in {table}. It needs one: {}",
+            match (&figures, unfinished) {
+                (Some(figures), None) => format!("{figures}, column {column}"),
+                _ => "run the suite to its end for the figures".into(),
+            }
+        ));
     };
     let (expected, line) = (row.expected, row.line);
-    let unfinished = run.unfinished.as_deref();
-    let Some((matched, cases)) = run.counts else {
+    let (Some(counts), Some(figures)) = (run.counts, figures) else {
         return Verdict::Worse(format!(
             "{suite}: did not finish ({}), recorded {expected} of {} cases as zsh expects",
             unfinished.unwrap_or("it printed no result"),
             row.cases
         ));
     };
-    let figures = format!("{matched} of {cases} cases as zsh expects, recorded {expected}");
+    let (matched, cases) = (counts.matched, counts.cases);
     if cases != row.cases {
         Verdict::Worse(format!(
             "{suite}: has {cases} cases, line {line} of {table} says {}: the table is for other tests",
             row.cases
         ))
     } else if let Some(why) = unfinished {
-        Verdict::Worse(format!("{suite}: did not finish ({why}): {figures}"))
+        Verdict::Worse(format!(
+            "{suite}: did not finish ({why}): {figures}, recorded {expected}"
+        ))
     } else if matched < expected {
-        Verdict::Worse(format!("{suite}: worse than recorded: {figures}"))
+        Verdict::Worse(format!(
+            "{suite}: worse than recorded: {figures}, recorded {expected}"
+        ))
     } else if matched > expected {
         Verdict::Better(format!(
-            "{suite}: better than recorded: {figures}. Change {expected} to {matched} in line {line} of {table}, column {column}"
+            "{suite}: better than recorded: {figures}, recorded {expected}. \
+             Change {expected} to {matched} in line {line} of {table}, column {column}"
         ))
     } else {
-        Verdict::Same(format!(
-            "{suite}: as recorded, {matched} of {cases} cases as zsh expects"
-        ))
+        Verdict::Same(format!("{suite}: as recorded, {figures}"))
     }
 }
 
@@ -207,8 +246,74 @@ fn side_by_side<T: Send>(names: &[&str], jobs: usize, work: impl Fn(&str) -> T +
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+/// Every suite once: those that drive a terminal one at a time, the others
+/// `jobs` side by side. One that came out worse runs once more, alone, and
+/// that run counts: on a busy machine a suite can be late and nothing else.
+/// `run` gets the suite and whether this is its second run. The verdicts
+/// come in the order of the suites.
+fn all<E: Send>(
+    suites: &[&str],
+    jobs: usize,
+    run: impl Fn(&str, bool) -> Result<Verdict, E> + Sync,
+) -> Result<Vec<Verdict>, E> {
+    let (alone, beside): (Vec<&str>, Vec<&str>) = suites
+        .iter()
+        .copied()
+        .partition(|suite| drives_a_terminal(suite));
+    let mut first: Vec<_> = side_by_side(&beside, jobs, |suite| run(suite, false))
+        .into_iter()
+        .zip(&beside)
+        .collect();
+    for suite in &alone {
+        first.push((run(suite, false), suite));
+    }
+    let mut verdicts = BTreeMap::new();
+    for (verdict, suite) in first {
+        let mut verdict = verdict?;
+        if matches!(verdict, Verdict::Worse(_)) {
+            verdict = run(suite, true)?;
+        }
+        verdicts.insert(*suite, verdict);
+    }
+    Ok(suites.iter().map(|suite| verdicts[suite].clone()).collect())
+}
+
+/// The last lines of a run, and whether nothing is worse than recorded.
+/// A line of the table without a suite is as wrong as a suite without a line.
+fn conclusion(
+    verdicts: &[Verdict],
+    rows: &BTreeMap<String, Row>,
+    has_suite: impl Fn(&str) -> bool,
+    table: &str,
+) -> (Vec<String>, bool) {
+    let (mut same, mut better, mut worse) = (0, 0, 0);
+    let mut lines = vec![];
+    for verdict in verdicts {
+        *match verdict {
+            Verdict::Same(_) => &mut same,
+            Verdict::Better(_) => &mut better,
+            Verdict::Worse(_) => &mut worse,
+        } += 1;
+        lines.push(verdict.line().to_owned());
+    }
+    for (suite, row) in rows {
+        if !has_suite(suite) {
+            worse += 1;
+            lines.push(format!(
+                "{suite}: line {} of {table} has no suite",
+                row.line
+            ));
+        }
+    }
+    lines.push(format!(
+        "{} suites: {same} as recorded, {better} better, {worse} worse or not finished",
+        verdicts.len()
+    ));
+    (lines, worse == 0)
+}
+
 /// Runs one suite in a process of its own and prints what it printed, in one piece.
-fn one(xtask: &Path, suite: &str, note: &str) -> io::Result<Run> {
+fn one(xtask: &Path, suite: &str, again: bool) -> io::Result<(Run, String)> {
     let start = Instant::now();
     let mut command = Command::new(xtask);
     command
@@ -217,11 +322,13 @@ fn one(xtask: &Path, suite: &str, note: &str) -> io::Result<Run> {
     let output = runner::capture(&mut command, None)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut out = io::stdout().lock();
-    write!(out, "{stdout}{stderr}")?;
-    writeln!(out, "{suite}: {:.1} s{note}", start.elapsed().as_secs_f64())?;
-    out.flush()?;
-    Ok(measured(suite, output.status.code(), &stdout, &stderr))
+    let took = format!(
+        "{:.1} s{}",
+        start.elapsed().as_secs_f64(),
+        if again { ", its second run" } else { "" }
+    );
+    let run = measured(suite, output.status.code(), &stdout, &stderr);
+    Ok((run, format!("{stdout}{stderr}{suite}: {took}\n")))
 }
 
 pub(super) fn run(suites: &[String], table: &Path, shown: &str) -> io::Result<bool> {
@@ -233,67 +340,48 @@ pub(super) fn run(suites: &[String], table: &Path, shown: &str) -> io::Result<bo
     let jobs = jobs(env::var_os("ZETA_SUITE_JOBS").as_deref())?;
     // What every suite would refuse is refused here, once.
     let dir = terminal::check(suites)?;
+    let has_suite = |suite: &str| dir.join(format!("{suite}.ztst")).is_file();
+    let mut names: Vec<&str> = vec![];
+    for suite in suites {
+        if !has_suite(suite) {
+            return Err(io::Error::other(format!(
+                "no suite {suite} in {}",
+                dir.display()
+            )));
+        }
+        if !names.contains(&suite.as_str()) {
+            names.push(suite);
+        }
+    }
     // Built here, so that the suites do not wait for one another's build.
     build_bins(false)?;
     let xtask = env::current_exe()?;
     let started = Instant::now();
-    let (alone, beside): (Vec<&str>, Vec<&str>) = suites
-        .iter()
-        .map(String::as_str)
-        .partition(|suite| drives_a_terminal(suite));
-    let judge = |suite: &str, run: &Run| verdict(suite, rows.get(suite), run, shown, system);
-    let mut verdicts = BTreeMap::new();
-    let first = side_by_side(&beside, jobs, |suite| one(&xtask, suite, ""));
-    for (suite, run) in beside.iter().zip(first) {
-        let mut verdict = judge(suite, &run?);
-        if matches!(verdict, Verdict::Worse(_)) && jobs > 1 && beside.len() > 1 {
-            // The others took time from it. Alone it shows what it does.
-            verdict = judge(suite, &one(&xtask, suite, ", again and alone")?);
-        }
-        verdicts.insert(*suite, verdict);
-    }
-    for suite in alone {
-        verdicts.insert(suite, judge(suite, &one(&xtask, suite, "")?));
-    }
-    let (mut same, mut better, mut worse) = (0, 0, 0);
-    let mut lines = vec![];
-    for verdict in verdicts.into_values() {
-        let (count, line) = match verdict {
-            Verdict::Same(line) => (&mut same, line),
-            Verdict::Better(line) => (&mut better, line),
-            Verdict::Worse(line) => (&mut worse, line),
-        };
-        *count += 1;
-        lines.push(line);
-    }
-    // A line of the table without a suite is as wrong as a suite without a line.
-    for (suite, row) in &rows {
-        if !dir.join(format!("{suite}.ztst")).is_file() {
-            worse += 1;
-            lines.push(format!(
-                "{suite}: line {} of {shown} has no suite in {}",
-                row.line,
-                dir.display()
-            ));
-        }
-    }
+    let verdicts = all(&names, jobs, |suite, again| {
+        let (run, report) = one(&xtask, suite, again)?;
+        let verdict = verdict(suite, rows.get(suite), &run, shown, system);
+        // In one piece, and its verdict at once: a run that is cut off has
+        // shown how far it came.
+        let mut out = io::stdout().lock();
+        writeln!(out, "{report}{}", verdict.line())?;
+        out.flush()?;
+        Ok::<_, io::Error>(verdict)
+    })?;
+    let (lines, ok) = conclusion(&verdicts, &rows, has_suite, shown);
+    println!(
+        "\nAll suites, after {:.0} s:",
+        started.elapsed().as_secs_f64()
+    );
     for line in lines {
         println!("{line}");
     }
-    println!(
-        "{} suites in {:.0} s: {same} as recorded, {better} better, {worse} worse or not finished",
-        suites.len(),
-        started.elapsed().as_secs_f64()
-    );
-    Ok(worse == 0)
+    Ok(ok)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// How long a test waits for other threads at most.
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+    use std::{sync::Condvar, time::Duration};
 
     const TEXT: &str =
         "# suite\tcases\tlinux\twindows\nA01grammar\t113\t113\t110\n\nB02typeset\t98\t86\t85\n";
@@ -328,6 +416,15 @@ mod tests {
         }
     }
 
+    fn counts(matched: usize, cases: usize) -> TallyCounts {
+        TallyCounts {
+            matched,
+            cases,
+            xpassed: 0,
+            unstarted: 0,
+        }
+    }
+
     fn report(tally: &str, end: &str) -> String {
         format!(
             "S01x (zeta)\nS01x.ztst: starting.\nS01x (zeta) {tally}\n{end}\n0/1 suites passed\n"
@@ -337,24 +434,44 @@ mod tests {
     #[test]
     fn a_run_is_read_from_what_the_suite_runner_printed() {
         let tally = "7/9 cases matched, 1 failed, 0 xpassed, 1 skipped, 0 not started";
-        let failed = report(tally, "S01x (zeta) Failed (exit status: 1)");
-        let run = measured("S01x", Some(1), &failed, "");
-        assert_eq!((run.counts, run.unfinished), (Some((7, 9)), None));
-        // Another suite's lines do not count for this one.
-        assert_eq!(
-            measured("S01", Some(1), &failed, "").unfinished.as_deref(),
-            Some("it printed no result")
-        );
+        for end in ["Failed (exit status: 1)", "Failed (exit code: 1)"] {
+            let failed = report(tally, &format!("S01x (zeta) {end}"));
+            let run = measured("S01x", Some(1), &failed, "");
+            assert_eq!((run.counts, run.unfinished), (Some(counts(7, 9)), None));
+            // Another suite's lines do not count for this one.
+            assert_eq!(
+                measured("S01", Some(1), &failed, "").unfinished.as_deref(),
+                Some("it printed no result")
+            );
+        }
+        // The driver broke down, though no case is left and none is new among those that differ.
+        for (end, why) in [
+            (
+                "Failed (exit status: 139)",
+                "zsh's driver ended with exit status: 139",
+            ),
+            (
+                "Failed (signal: 11 (SIGSEGV) (core dumped))",
+                "zsh's driver ended with signal: 11 (SIGSEGV) (core dumped)",
+            ),
+            (
+                "Failed (exit code: 0xc0000005)",
+                "zsh's driver ended with exit code: 0xc0000005",
+            ),
+        ] {
+            let broken = report(tally, &format!("S01x (zeta) {end}"));
+            let run = measured("S01x", Some(1), &broken, "");
+            assert_eq!(run.counts, Some(counts(7, 9)));
+            assert_eq!(run.unfinished.as_deref(), Some(why));
+        }
 
         let all = "9/9 cases matched, 0 failed, 0 xpassed, 0 skipped, 0 not started";
         let passed = report(all, "S01x (zeta) Passed (exit code: 0)");
         assert_eq!(measured("S01x", Some(0), &passed, "").unfinished, None);
-        // All cases, but no verdict of the driver at its end.
-        let crashed = report(all, "S01x (zeta) Failed (exit status: 139)");
+        // All cases, but the driver did not say so at its end.
+        let silent = report(all, "S01x (zeta) Failed (exit status: 1)");
         assert_eq!(
-            measured("S01x", Some(1), &crashed, "")
-                .unfinished
-                .as_deref(),
+            measured("S01x", Some(1), &silent, "").unfinished.as_deref(),
             Some("the suite ended as Failed after its last case")
         );
 
@@ -362,7 +479,14 @@ mod tests {
         let none = "0/8 cases matched, 0 failed, 0 xpassed, 0 skipped, 8 not started";
         let skipped = report(none, "S01x (zeta) Skipped (exit status: 2)");
         let run = measured("S01x", Some(0), &skipped, "");
-        assert_eq!((run.counts, run.unfinished), (Some((0, 8)), None));
+        assert_eq!(run.unfinished, None);
+        assert_eq!(
+            run.counts,
+            Some(TallyCounts {
+                unstarted: 8,
+                ..counts(0, 8)
+            })
+        );
         // One that stops in the middle has not.
         let part = "5/9 cases matched, 1 failed, 0 xpassed, 0 skipped, 3 not started";
         let stopped = report(part, "S01x (zeta) Failed (exit status: 1)");
@@ -376,11 +500,22 @@ mod tests {
             "6/9 cases matched, 0 failed, 0 xpassed, 0 skipped, 0 not started, 3 not applicable";
         let na = report(windows, "S01x (zeta) NotApplicable(3) (exit code: 1)");
         let run = measured("S01x", Some(0), &na, "");
-        assert_eq!((run.counts, run.unfinished), (Some((6, 9)), None));
+        assert_eq!((run.counts, run.unfinished), (Some(counts(6, 9)), None));
+        let unexpected = "8/9 cases matched, 0 failed, 1 xpassed, 0 skipped, 0 not started";
+        let xpassed = report(unexpected, "S01x (zeta) XPassed (exit status: 1)");
+        let run = measured("S01x", Some(0), &xpassed, "");
+        assert_eq!(run.unfinished, None);
+        assert_eq!(
+            run.counts,
+            Some(TallyCounts {
+                xpassed: 1,
+                ..counts(8, 9)
+            })
+        );
 
         let late = report(part, "S01x FAILED (timeout) after 300.004s");
         let run = measured("S01x", Some(1), &late, "");
-        assert_eq!(run.counts, Some((5, 9)));
+        assert_eq!(run.counts.map(|counts| counts.matched), Some(5));
         assert_eq!(run.unfinished.as_deref(), Some("the time limit ended it"));
 
         let run = measured("S01x", Some(2), "", "warning\nno zsh here\n\n");
@@ -404,7 +539,7 @@ mod tests {
             expected: 16,
         };
         let run = |matched, cases| Run {
-            counts: Some((matched, cases)),
+            counts: Some(counts(matched, cases)),
             unfinished: None,
         };
         let judge = |run: &Run| verdict("D01prompt", Some(&row), run, "the/table", "linux");
@@ -430,6 +565,22 @@ mod tests {
             judge(&run(16, 21)),
             Verdict::Worse(
                 "D01prompt: has 21 cases, line 12 of the/table says 20: the table is for other tests"
+                    .into()
+            )
+        );
+        // A case that passes where zsh expects a failure is not as zsh expects.
+        let xpassed = Run {
+            counts: Some(TallyCounts {
+                xpassed: 1,
+                ..counts(15, 20)
+            }),
+            unfinished: None,
+        };
+        assert_eq!(
+            judge(&xpassed),
+            Verdict::Worse(
+                "D01prompt: worse than recorded: 15 of 20 cases as zsh expects \
+                 (1 more where zsh expects a failure and there is none), recorded 16"
                     .into()
             )
         );
@@ -459,48 +610,183 @@ mod tests {
                     .into()
             )
         );
+        let unknown = |run: &Run| verdict("V17new", None, run, "the/table", "linux");
         assert_eq!(
-            verdict("V17new", None, &run(3, 3), "the/table", "linux"),
-            Verdict::Worse("V17new: not in the/table. Add a line for the suite".into())
+            unknown(&run(3, 3)),
+            Verdict::Worse(
+                "V17new: no line in the/table. It needs one: 3 of 3 cases as zsh expects, column linux"
+                    .into()
+            )
         );
+        assert_eq!(
+            unknown(&nothing),
+            Verdict::Worse(
+                "V17new: no line in the/table. It needs one: run the suite to its end for the figures"
+                    .into()
+            )
+        );
+    }
+
+    /// Counts how many are inside at once.
+    #[derive(Default)]
+    struct Inside {
+        now: Mutex<(usize, usize)>,
+        changed: Condvar,
+    }
+
+    impl Inside {
+        /// Comes in, waits until `wanted` are inside together or until it
+        /// has waited long enough, stays a moment and leaves.
+        fn pass(&self, wanted: usize) {
+            let mut now = self.now.lock().unwrap();
+            now.0 += 1;
+            now.1 = now.1.max(now.0);
+            self.changed.notify_all();
+            let patience = Duration::from_secs(5);
+            let (waited, _) = self
+                .changed
+                .wait_timeout_while(now, patience, |now| now.1 < wanted)
+                .unwrap();
+            drop(waited);
+            // One too many would come in during this moment and be counted.
+            thread::sleep(Duration::from_millis(40));
+            self.now.lock().unwrap().0 -= 1;
+        }
+
+        fn most(&self) -> usize {
+            self.now.lock().unwrap().1
+        }
     }
 
     #[test]
     fn suites_run_side_by_side_up_to_the_number_asked_for() {
-        use std::sync::{Barrier, mpsc};
         let names = ["a", "b", "c", "d", "e", "f", "g"];
         for jobs in [1, 3] {
-            let running = AtomicUsize::new(0);
-            let most = AtomicUsize::new(0);
-            // With three at a time the first three wait for one another:
-            // fewer than three side by side would never get past here.
-            let gate = Barrier::new(jobs);
-            let entered = AtomicUsize::new(0);
-            let (ended, watch) = mpsc::channel();
-            let results = thread::scope(|scope| {
-                let all = scope.spawn(|| {
-                    let results = side_by_side(&names, jobs, |name| {
-                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                        most.fetch_max(now, Ordering::SeqCst);
-                        if entered.fetch_add(1, Ordering::SeqCst) < jobs {
-                            gate.wait();
-                        }
-                        running.fetch_sub(1, Ordering::SeqCst);
-                        name.to_uppercase()
-                    });
-                    ended.send(()).unwrap();
-                    results
-                });
-                assert!(
-                    watch.recv_timeout(PATIENCE).is_ok(),
-                    "{jobs} at a time did not come together"
-                );
-                all.join().unwrap()
+            let inside = Inside::default();
+            let results = side_by_side(&names, jobs, |name| {
+                inside.pass(jobs);
+                name.to_uppercase()
             });
             assert_eq!(results, ["A", "B", "C", "D", "E", "F", "G"]);
-            assert_eq!(most.load(Ordering::SeqCst), jobs);
+            assert_eq!(inside.most(), jobs);
         }
         assert!(side_by_side(&[], 4, |name| name.len()).is_empty());
+    }
+
+    #[test]
+    fn a_worse_suite_runs_once_more_alone_and_that_run_counts() {
+        let suites = [
+            "A01late", "A02bad", "A03good", "B01good", "X01late", "Y01bad", "Y02good",
+        ];
+        let calls = Mutex::new(Vec::new());
+        let inside = Inside::default();
+        // Beside others: how many were inside when one came in that must be alone.
+        let company = Mutex::new(Vec::new());
+        let verdicts = all(&suites, 3, |suite, again| {
+            calls.lock().unwrap().push((suite.to_owned(), again));
+            if again || drives_a_terminal(suite) {
+                company.lock().unwrap().push(inside.now.lock().unwrap().0);
+                inside.pass(1);
+            } else {
+                inside.pass(3);
+            }
+            Ok::<_, ()>(if suite.ends_with("good") {
+                Verdict::Same(format!("{suite} good"))
+            } else if suite.ends_with("late") && again {
+                Verdict::Better(format!("{suite} in time"))
+            } else {
+                Verdict::Worse(format!("{suite} {again}"))
+            })
+        })
+        .unwrap();
+        let lines: Vec<_> = verdicts.iter().map(Verdict::line).collect();
+        assert_eq!(
+            lines,
+            [
+                "A01late in time",
+                "A02bad true",
+                "A03good good",
+                "B01good good",
+                "X01late in time",
+                "Y01bad true",
+                "Y02good good"
+            ]
+        );
+        assert_eq!(verdicts[0], Verdict::Better("A01late in time".into()));
+        assert_eq!(verdicts[1], Verdict::Worse("A02bad true".into()));
+        let mut calls = calls.into_inner().unwrap();
+        // The second runs come after every first run, in the order of the first runs.
+        let second: Vec<_> = calls.split_off(7).into_iter().collect();
+        let name = |suite: &str, again| (suite.to_owned(), again);
+        assert_eq!(
+            second,
+            [
+                name("A01late", true),
+                name("A02bad", true),
+                name("X01late", true),
+                name("Y01bad", true)
+            ]
+        );
+        assert_eq!(
+            calls[4..],
+            [
+                name("X01late", false),
+                name("Y01bad", false),
+                name("Y02good", false)
+            ]
+        );
+        calls.sort();
+        assert_eq!(calls, suites.map(|suite| name(suite, false)));
+        // Three of the four others were inside together, and nobody beside a
+        // terminal suite or a second run.
+        assert_eq!(inside.most(), 3);
+        assert_eq!(*company.lock().unwrap(), [0; 7]);
+
+        let failed = all(&suites, 3, |suite, _| {
+            if suite == "B01good" {
+                Err("no such program")
+            } else {
+                Ok(Verdict::Same(String::new()))
+            }
+        });
+        assert_eq!(failed, Err("no such program"));
+    }
+
+    #[test]
+    fn a_run_fails_for_a_worse_suite_and_for_a_line_without_a_suite() {
+        let rows = rows(TEXT, "t", 2).unwrap();
+        let same = Verdict::Same("A01grammar: as recorded".into());
+        let better = Verdict::Better("B02typeset: better".into());
+        let worse = Verdict::Worse("B02typeset: worse".into());
+        let (lines, ok) = conclusion(&[same.clone(), better], &rows, |_| true, "t");
+        assert!(ok);
+        assert_eq!(
+            lines,
+            [
+                "A01grammar: as recorded",
+                "B02typeset: better",
+                "2 suites: 1 as recorded, 1 better, 0 worse or not finished"
+            ]
+        );
+        let (lines, ok) = conclusion(&[same.clone(), worse], &rows, |_| true, "t");
+        assert!(!ok);
+        assert_eq!(
+            lines[1..],
+            [
+                "B02typeset: worse",
+                "2 suites: 1 as recorded, 0 better, 1 worse or not finished"
+            ]
+        );
+        // Only some suites ran, and the folder has no B02typeset.
+        let (lines, ok) = conclusion(&[same], &rows, |suite| suite != "B02typeset", "t");
+        assert!(!ok);
+        assert_eq!(
+            lines[1..],
+            [
+                "B02typeset: line 4 of t has no suite",
+                "1 suites: 1 as recorded, 0 better, 1 worse or not finished"
+            ]
+        );
     }
 
     #[test]
@@ -549,10 +835,8 @@ mod tests {
     #[test]
     fn the_table_has_the_suites_and_cases_of_zsh() {
         let [linux, _] = table();
-        let Some(dir) = xtask::or_skip(
-            "the_table_has_the_suites_and_cases_of_zsh",
-            xtask::test_dir(),
-        ) else {
+        let name = "the_table_has_the_suites_and_cases_of_zsh";
+        let Some(dir) = xtask::or_skip(name, xtask::test_dir()) else {
             return;
         };
         let mut found = BTreeMap::new();
