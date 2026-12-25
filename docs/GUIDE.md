@@ -95,7 +95,7 @@ loaded. [MODULES.md](MODULES.md) lists what there is.
 
 It takes a folder only if no other account can change it, the functions in it, or a folder above. An interactive shell
 names a folder that it refused, with the reason. Links are passed over, such as those of Homebrew or NixOS. A folder that you
-trust can always be added to `fpath` in `.zshrc`.
+trust can always be added to `fpath` in `.zshrc`. Its functions are used then, and the shell no longer names it.
 
 The folder `functions` that comes with zeta has the functions of zsh 5.9.3: completion with the completions of more than
 1,500 commands, `vcs_info`, `zmv`, `zcalc`, `run-help`, `edit-command-line`, `promptinit` with its themes and more. Load them

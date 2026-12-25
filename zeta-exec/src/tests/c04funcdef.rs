@@ -27,9 +27,6 @@ fn whence_verbose_reports_the_source_of_a_loaded_autoload() {
         crate::tests::eval_at("fpath=(.); autoload oops; oops; whence -v oops", dir.path());
 
     assert!(err.is_empty(), "{err}");
-    assert!(out.starts_with("oops is a shell function from "), "{out}");
-    assert!(
-        out.ends_with("/oops\n") || out.ends_with("\\oops\n"),
-        "{out}"
-    );
+    let file = crate::tests::shown(&dir.path().join("oops"));
+    assert_eq!(out, format!("oops is a shell function from {file}\n"));
 }

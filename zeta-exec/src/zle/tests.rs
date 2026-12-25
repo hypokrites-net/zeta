@@ -3667,6 +3667,8 @@ fn a_key_puts_off_the_end_of_an_idle_shell() {
 #[test]
 fn a_paste_at_the_named_command_prompt_stays_in_the_name() {
     let mut s = session();
+    // A program can have the name that is typed: `ab` comes with Apache.
+    eval(&mut s, "path=()");
     let mut t = Scripted::default();
     t.keys(b"a\x1bx\x1b[200~accept-line\recho \x1b]0;b\x07\r\x1b[201~");
     t.events.push_back(Input::Resize);

@@ -6,6 +6,8 @@ pub(crate) use permissions::{chmod, masked_open, mkdir, system_files};
 mod limits;
 pub(crate) use limits::validate_limit;
 mod unix_tools;
+#[cfg(test)]
+pub(crate) use permissions::{administrator, fixture_directory, fixture_directory_acl};
 pub(crate) use permissions::{
     ancestor_access, changed_by, check_access, check_handle_access, file_access, file_rights,
     handle_access, handle_owned, id_name, identity, identity_name, owned, user_groups,
@@ -16,8 +18,6 @@ pub(crate) use permissions::{
 pub(crate) use permissions::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
 };
-#[cfg(test)]
-pub(crate) use permissions::{fixture_directory, fixture_directory_acl};
 use std::{
     io::{Read, Write},
     mem::{size_of, size_of_val},

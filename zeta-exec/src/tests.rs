@@ -4211,6 +4211,21 @@ pub(crate) fn tempfile() -> std::io::Result<std::fs::File> {
     crate::temp::another_name(tempfile::tempfile)
 }
 
+/// A path as listings and traces show it. zsh quotes a word with `~` in it, and
+/// a temporary folder on Windows can have a short name such as `RUNNER~1`.
+pub(super) fn shown(path: &std::path::Path) -> String {
+    let path = word::directory_bytes(path);
+    String::from_utf8(expansion::display_quoted(&path, false, false)).unwrap()
+}
+
+/// A temporary folder under its long name. A short one, `RUNNER~1`, is another
+/// name than `cd -P` arrives at, and its `~` excludes in an extended pattern.
+fn long_tempdir() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    let path = platform::physical_directory(dir.path()).unwrap();
+    (dir, path)
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
@@ -6057,8 +6072,8 @@ fn sourcing_null_resets_status_like_an_empty_script() {
 
 #[test]
 fn chase_links_defaults_and_overrides_are_per_invocation() {
-    let dir = tempdir().unwrap();
-    let mut shell = new_runtime("zsh", dir.path().to_owned(), &[]);
+    let (_dir, path) = long_tempdir();
+    let mut shell = new_runtime("zsh", path.clone(), &[]);
     for enabled in [false, true, false] {
         if enabled {
             shell.options.insert_id(opt!("chaselinks"));
@@ -6086,10 +6101,10 @@ fn chase_links_defaults_and_overrides_are_per_invocation() {
             }
         }
     }
-    fs::create_dir(dir.path().join("-L")).unwrap();
+    fs::create_dir(path.join("-L")).unwrap();
     let (status, out, err) = eval_at(
         "start=$PWD; setopt CHASE_LINKS; pushd -q -- -L && popd && [[ $PWD = $start ]] && print ok",
-        dir.path(),
+        &path,
     );
     assert_eq!(status.last, 0, "{err}");
     assert_eq!(out, "ok\n");
@@ -8902,8 +8917,12 @@ fn files_module_permissions() {
     for (cmd, writable) in [("chmod -R 500 box", false), ("zf_chmod -R 700 box", true)] {
         let (s, _, err) = eval_at(&format!("zmodload zsh/files; {cmd}"), p);
         assert_eq!((s.last, err.as_str()), (0, ""));
+        // chmod leaves administrators their rights, as root has them on Linux.
         #[cfg(windows)]
-        assert_eq!(platform::check_access(&file, true).is_ok(), writable);
+        assert_eq!(
+            platform::check_access(&file, true).is_ok(),
+            writable || platform::administrator()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -10459,7 +10478,10 @@ fn nested_exit_traps_keep_status_and_restore_the_outer_handler() {
 
 #[test]
 fn d01_trace_records_hook_comparisons_and_array_assignment() {
-    let (status, out, err) = eval(
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (status, out, err) = eval_at(
         r#"zsh_directory_name() {
     [[ $1 = d ]] || return 1
     [[ $2 = */sub ]] || return 1
@@ -10469,14 +10491,13 @@ cd sub
 PS4='%N:%i> '
 setopt xtrace
 print -P %~"#,
+        dir.path(),
     );
     assert_eq!(status.last, 0);
     assert_eq!(out, "~[leaf]\n");
     assert!(err.contains("zsh_directory_name:1> [[ d = d ]]\n"), "{err}");
-    assert!(
-        err.contains("zsh_directory_name:2> [[ ") && err.contains("/sub = */sub ]]\n"),
-        "{err}"
-    );
+    let second = format!("zsh_directory_name:2> [[ {} = */sub ]]\n", shown(&sub));
+    assert!(err.contains(&second), "{err}");
     assert!(err.contains("zsh_directory_name:3> reply=( leaf "), "{err}");
 }
 
@@ -10563,14 +10584,14 @@ fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
     // reuses its dump only when that count matches the dump's `#files:`.
     // A native Windows path lost its backslashes under GLOB_SUBST, the count
     // was 0 and every warm compinit rebuilt the dump.
-    let dir = tempdir().unwrap();
+    let (_dir, path) = long_tempdir();
     for name in ["_one", "_two", "plain", "_three.zwc"] {
-        fs::write(dir.path().join(name), ":").unwrap();
+        fs::write(path.join(name), ":").unwrap();
     }
     let mut env = platform::Environment::default();
     env.set("ZETA_NO_CACHE", "1".as_ref());
-    env.set("FIXTURE_DIR", dir.path().as_os_str());
-    let state = runtime_from_environment("zsh", dir.path().into(), &[], env);
+    env.set("FIXTURE_DIR", path.as_os_str());
+    let state = runtime_from_environment("zsh", path, &[], env);
     let (status, out, err) = eval_in(
         "setopt extendedglob; fpath=($FIXTURE_DIR); a=( ${^~fpath:/.}/^([^_]*|*~|*.zwc)(N) ); print $#a",
         state,
@@ -11376,7 +11397,13 @@ fn windows_read_and_write_conditions_use_the_acl_and_read_only_attribute() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(p.join("ro"), perms).unwrap();
-    assert_eq!(out, "rw 0 0\nro 0 1\nnone 1 1\n", "{err}");
+    // An administrator may read and write it all the same, as root on Linux.
+    let none = if platform::administrator() {
+        "0 0"
+    } else {
+        "1 1"
+    };
+    assert_eq!(out, format!("rw 0 0\nro 0 1\nnone {none}\n"), "{err}");
 }
 
 #[cfg(windows)]

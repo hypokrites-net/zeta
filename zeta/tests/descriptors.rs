@@ -260,8 +260,11 @@ fn a_background_command_keeps_its_redirections_to_the_end() {
 #[test]
 fn a_standard_descriptor_closed_by_the_caller_stays_closed() {
     let place = Place::new();
+    // The program is the shell of the system. Some systems have an `echo` and
+    // a `cat` that open /dev/null when they are started without a descriptor.
     let (_, err) = place.run_from_sh(
-        "\"$0\" -fc 'print hi; print -u1 x; print -u2 $?; /bin/echo external; print -u2 $?' >&-",
+        "\"$0\" -fc 'print hi; print -u1 x; print -u2 $?
+             /bin/sh -c \"echo external\"; print -u2 $?' >&-",
     );
     let lines: Vec<_> = err.lines().collect();
     assert_eq!(lines.len(), 5, "{err}");
@@ -452,11 +455,17 @@ fn a_program_gets_exchanged_descriptors() {
 #[test]
 fn the_shell_starts_with_room_for_few_descriptors() {
     let place = Place::new();
+    // Whatever started the tests can leave them descriptors of its own, as the
+    // first line does. The shell is to have the standard ones only.
+    let close = "exec 11</dev/null 12</dev/null
+         for fd in /proc/$$/fd/*; do
+             fd=${fd##*/}; if ((fd > 2)); then eval \"exec $fd<&-\"; fi
+         done";
     for limit in [4, 5, 6, 8] {
         let script = format!("ulimit -Sn {limit}; \"$0\" -fc 'print ok; /bin/echo external'");
         let output = place
             .command("/bin/bash")
-            .args(["-c", &format!("exec 7<&- 10<&-; {script}"), SHELL])
+            .args(["-c", &format!("{close}; {script}"), SHELL])
             .output()
             .unwrap();
         assert_eq!(output.stdout, b"ok\nexternal\n", "{limit}: {output:?}");
