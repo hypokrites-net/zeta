@@ -126,7 +126,11 @@ const OLD: &str = "#files: 0\tversion: 0\n";
 /// zsh/files, which `compdump` gets on Windows where no program has the name.
 #[cfg(windows)]
 fn home(rc: &str) -> (tempfile::TempDir, String) {
-    let home = tempfile::tempdir().unwrap();
+    // Under its long name: `compinit` counts no files, in zsh neither, in a
+    // folder like `RUNNER~1`, for `~` excludes in its pattern.
+    let temporary = std::env::temp_dir().canonicalize().unwrap();
+    let temporary = temporary.to_str().unwrap().trim_start_matches(r"\\?\");
+    let home = tempfile::tempdir_in(temporary).unwrap();
     let functions = home.path().join("functions");
     fs::create_dir(&functions).unwrap();
     let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../functions");

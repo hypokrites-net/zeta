@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{eval_at, eval_in};
+use crate::tests::{eval_at, eval_in, shown};
 use std::fs;
 
 #[test]
@@ -92,9 +92,9 @@ fn auto_name_dirs_registers_global_scalar_paths_and_updates_existing_names() {
         hash -d"#,
         shell,
     );
-    let base = String::from_utf8(word::directory_bytes(root.path())).unwrap();
+    let [child, other] = ["child", "other"].map(|name| shown(&root.path().join(name)));
     assert_eq!(status.last, 0, "{err}");
-    assert_eq!(out, format!("sample={base}/child\nsample={base}/other\n"));
+    assert_eq!(out, format!("sample={child}\nsample={other}\n"));
     assert!(err.is_empty(), "{err}");
 }
 
@@ -111,8 +111,8 @@ fn auto_name_dirs_ignores_local_bindings_even_when_they_shadow_registered_names(
         hash -d"#,
         shell,
     );
-    let base = String::from_utf8(word::directory_bytes(root.path())).unwrap();
+    let global = shown(&root.path().join("global"));
     assert_eq!(status.last, 0, "{err}");
-    assert_eq!(out, format!("shared={base}/global\nshared={base}/global\n"));
+    assert_eq!(out, format!("shared={global}\nshared={global}\n"));
     assert!(err.is_empty(), "{err}");
 }

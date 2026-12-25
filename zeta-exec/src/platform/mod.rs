@@ -213,6 +213,10 @@ pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTermin
     mend_line_input();
     Ok(current_terminal_modes().map(|_| ShellTerminal))
 }
+#[cfg(all(windows, test))]
+pub(crate) use windows::{
+    administrator, assert_windows_mode, fixture_directory, fixture_directory_acl,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     ancestor_access, changed_by, check_handle_access, handle_access, handle_owned,
@@ -229,8 +233,6 @@ pub(crate) use windows::{
 pub(crate) use windows::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
 };
-#[cfg(all(windows, test))]
-pub(crate) use windows::{fixture_directory, fixture_directory_acl};
 #[derive(Clone, Copy)]
 pub(crate) enum Launch<'a> {
     Inherited,

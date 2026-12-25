@@ -16,6 +16,9 @@ fn shell() -> OsString {
     std::env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| env!("CARGO_BIN_EXE_zeta").into())
 }
 
+#[cfg(windows)]
+const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+
 /// Standard output and error of the shell, with `input` on standard input.
 fn run_in(home: &Path, args: &[&str], input: &str) -> (String, String) {
     let mut command = if std::env::var_os("ZETA_ORACLE_ZSH").is_some() {
@@ -27,6 +30,9 @@ fn run_in(home: &Path, args: &[&str], input: &str) -> (String, String) {
         Command::new(shell())
     };
     common::isolate(&mut command, home);
+    // A shell started from a program of low priority would have that as well.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, NORMAL_PRIORITY_CLASS);
     let mut child = command
         .current_dir(home)
         .args(args)

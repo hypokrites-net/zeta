@@ -378,10 +378,10 @@
 
 # closed input
 ! unix
-: bindkey -e; w() { [[ -t 0 ]]; note "t $?"; cat; note "cat $?"; read -k x; note "$? $x"; }; zle -N w; bindkey '^T' w; exec 9<&0 0<&-
+: bindkey -e; w() { [[ -t 0 ]]; note "t $?"; sh -c '[ -e /dev/fd/0 ]'; note "sh $?"; read -k x; note "$? $x"; }; zle -N w; bindkey '^T' w; exec 9<&0 0<&-
 > a^T
 = t 1
-= cat 1
+= sh 1
 > y
 = 0 y
 > b^F

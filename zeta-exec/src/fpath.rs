@@ -515,10 +515,13 @@ fn join(paths: &[PathBuf]) -> OsString {
 
 impl super::Shell<'_> {
     /// Before a prompt: say once that a folder with functions is not used.
-    /// Without the line, only a missing `compinit` would show it.
+    /// Without the line, only a missing `compinit` would show it. It is left
+    /// out when the user put that folder into `fpath`, for its functions are
+    /// used then, or another one that has `compinit`.
     pub(super) fn tell_refused_functions(&self, fds: &super::Descriptors) {
         if let Automatic::Preset(preset) = &self.automatic_fpath
             && let Some(refused) = preset.untold()
+            && !self.names_a_library(preset, &refused.folder)
             && let Ok(mut out) = super::platform::file(fds, 2)
         {
             let _ = writeln!(
@@ -528,6 +531,28 @@ impl super::Shell<'_> {
                 refused.reason()
             );
         }
+    }
+
+    /// Whether `fpath` has the folder `refused`, or one with `compinit` that is
+    /// not one of those the search found.
+    fn names_a_library(&self, preset: &Preset, refused: &Path) -> bool {
+        let Some(Data::Scalar(value)) = self.variables.get("FPATH").map(|p| &p.data) else {
+            return false;
+        };
+        // An empty text would be one empty path, the current folder.
+        if value.is_empty() {
+            return false;
+        }
+        let refused = refused.canonicalize().ok();
+        super::word::native(value).is_ok_and(|value| {
+            env::split_paths(value)
+                .filter(|dir| !preset.found().dirs.contains(dir))
+                .map(|dir| self.locate(dir))
+                .any(|dir| {
+                    dir.join("compinit").is_file()
+                        || refused.is_some() && dir.canonicalize().ok() == refused
+                })
+        })
     }
 
     pub(super) fn autoload_file(
@@ -1238,6 +1263,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// Loading any function searches, to know which files must be trusted. The
+    /// functions of a refused folder that the user put into `fpath` are used.
+    #[test]
+    fn a_shell_whose_fpath_names_a_library_is_told_of_no_refused_folder() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, _) = make_discoverable_test_tree(&root);
+        let misc = root.join("Functions/Misc");
+        make_untrusted(&misc);
+        fs::write(misc.join(MARK), []).unwrap();
+        fs::write(tmp.path().join("mine"), "x=loaded").unwrap();
+        for (folder, name) in [("one", MARK), ("other", "compinit")] {
+            let folder = tmp.path().join(folder);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(name), []).unwrap();
+        }
+        for (script, told) in [
+            // The current folder is not in an empty `fpath`.
+            ("cd other; autoload $OLDPWD/mine; autoload() { : }", true),
+            ("fpath=(. one $fpath)", true),
+            ("fpath=(. $fpath)", true),
+            ("fpath+=(.)", true),
+            ("fpath=(. zsh-src $fpath)", true),
+            ("fpath=(. $PWD/zsh-src/Functions/Misc $fpath)", false),
+            ("fpath=(. zsh-src/Completion/../Functions/Misc)", false),
+            ("fpath=(. other $fpath)", false),
+        ] {
+            assert_told(tmp.path(), OsStr::new(""), &test, script, told);
+        }
+    }
+
+    #[test]
+    fn folders_that_the_search_found_do_not_hide_a_refused_one() {
+        let tmp = trusted_tempdir();
+        let (test, _) = make_discoverable_test_tree(&tmp.path().join("zsh-src"));
+        fs::write(tmp.path().join("mine"), "x=loaded").unwrap();
+        // A zsh in PATH, whose functions others may change.
+        let bin = tmp.path().join("old/bin");
+        make_trusted(&bin);
+        fs::write(bin.join(format!("zsh{}", env::consts::EXE_SUFFIX)), []).unwrap();
+        let share = tmp.path().join("old/share/zsh");
+        make_trusted(&share);
+        let functions = share.join("functions");
+        make_untrusted(&functions);
+        fs::write(functions.join(MARK), []).unwrap();
+        assert_told(tmp.path(), bin.as_os_str(), &test, "fpath=(. $fpath)", true);
+    }
+
+    /// Whether the first prompt after `script` tells of a refused folder.
+    fn assert_told(folder: &Path, path: &OsStr, test: &Path, script: &str, told: bool) {
+        let err = crate::tests::tempfile().unwrap();
+        let fds: crate::Descriptors = [(2, Some(Arc::new(err)))].into_iter().collect();
+        let mut session = crate::Interactive::with_io(folder.into(), fds.clone(), false).unwrap();
+        let preset = Arc::new(Preset::of_shell(path, test.as_os_str()));
+        session.shell.variables.preset_fpath(preset.clone());
+        session.shell.automatic_fpath = Automatic::Preset(preset.clone());
+        let script = format!("{script}; autoload -Uz mine; mine; [[ $x = loaded ]]");
+        let status = session.shell.evaluate(script.as_bytes(), "zsh", &fds);
+        assert_eq!(status.unwrap(), 0, "{script}");
+        assert!(preset.searched(), "{script}");
+        session.cooked_precmd();
+        let mut file = crate::platform::file(&fds, 2).unwrap();
+        io::Seek::rewind(&mut file).unwrap();
+        let shown = io::read_to_string(file).unwrap();
+        assert_eq!(shown.contains("are not used"), told, "{script}: {shown}");
+    }
+
     #[test]
     fn discover_packaged_share_excludes_untrusted_share() {
         let tmp = trusted_tempdir();
@@ -1420,7 +1512,8 @@ pub(crate) mod tests {
                 false,
             ),
             (
-                "unset x; print ${x-none} $PATH ${+nothing}; path+=(/none)",
+                // Without -r, `\x86` in the PATH of Windows is a byte.
+                r"unset x; PATH='\x86'$PATH; print -r -- ${x-none} $PATH ${+nothing}; path+=(/none)",
                 false,
             ),
             (

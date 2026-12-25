@@ -403,6 +403,49 @@ pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
     create_directory_acl(path, grants).unwrap();
 }
 
+/// Whether the rights of the administrators are in force for this process. An
+/// administrator whose programs are not elevated does not have them.
+#[cfg(test)]
+pub(crate) fn administrator() -> bool {
+    let mut group = [0usize; 16];
+    let mut size = size_of_val(&group) as u32;
+    let mut member = 0;
+    // SAFETY: the buffer is writable for `size` bytes and then holds the SID.
+    unsafe {
+        let sid = group.as_mut_ptr().cast();
+        assert_ne!(
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, ptr::null_mut(), sid, &mut size),
+            0
+        );
+        assert_ne!(CheckTokenMembership(ptr::null_mut(), sid, &mut member), 0);
+    }
+    member != 0
+}
+
+/// Whether the right to make backups is switched on. Folders are then listed
+/// whatever their access lists say. Programs of Git for Windows switch it on
+/// for an administrator, and what they start inherits it.
+#[cfg(test)]
+fn reads_past_access_lists() -> bool {
+    let buf = read_token(TokenPrivileges).unwrap();
+    let base = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+    let mut backup = windows_sys::Win32::Foundation::LUID::default();
+    // SAFETY: the name is NUL-terminated. The aligned token buffer has the
+    // count and that many records behind it.
+    let held = unsafe {
+        assert_ne!(
+            LookupPrivilegeValueW(ptr::null(), SE_BACKUP_NAME, &mut backup),
+            0
+        );
+        let first = ptr::addr_of!((*base).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(first, (*base).PrivilegeCount as usize)
+    };
+    held.iter().any(|privilege| {
+        (privilege.Luid.LowPart, privilege.Luid.HighPart) == (backup.LowPart, backup.HighPart)
+            && privilege.Attributes & SE_PRIVILEGE_ENABLED != 0
+    })
+}
+
 #[cfg(test)]
 mod d02_unreadable {
     use super::*;
@@ -463,6 +506,15 @@ mod d02_unreadable {
 
     #[test]
     fn directory_listing_and_search_are_independent() {
+        if reads_past_access_lists() {
+            // Not with eprintln, which a passed test does not show.
+            let _ = io::Write::write_all(
+                &mut io::stderr(),
+                b"directory_listing_and_search_are_independent is skipped: \
+                  this account has the right to list every folder\n",
+            );
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let mut guards = vec![];
@@ -1281,12 +1333,12 @@ pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod mode_tests {
+pub(crate) mod mode_tests {
     use super::*;
     use crate::tests::eval_at;
     use std::fs;
     use tempfile::tempdir;
-    fn assert_windows_mode(path: &std::path::Path, mode: u32) {
+    pub(crate) fn assert_windows_mode(path: &std::path::Path, mode: u32) {
         let file = fs::File::options()
             .access_mode(READ_CONTROL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
