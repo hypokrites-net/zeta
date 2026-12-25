@@ -82,13 +82,40 @@ enum Form {
 }
 
 /// What is made of a value before the word gets it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum Change {
-    None,
     /// `${name:t}` and `h`, `r`, `e`: a part of a path.
     Path(u8),
     /// `${(qq)name}`
     Quotes,
+}
+
+/// The change, the name and the length of `{name:t}` and the like, or of
+/// `{(qq)name}`, behind a dollar. Only a whole value is changed, and one
+/// modifier with nothing behind it is all that is read here.
+fn changed_form(tail: &str) -> Option<(Change, &str, usize)> {
+    let rest = tail.strip_prefix('{')?;
+    let (quotes, rest) = match rest.strip_prefix("(qq)") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let length = if rest.starts_with(|c: char| c.is_ascii_digit()) {
+        rest.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        name_length(rest)
+    };
+    let (name, rest) = rest.split_at(length);
+    if name.is_empty() {
+        return None;
+    }
+    let length = tail.len() - rest.len();
+    match (quotes, rest.as_bytes()) {
+        (true, [b'}', ..]) => Some((Change::Quotes, name, length + 1)),
+        (false, [b':', m @ (b't' | b'h' | b'r' | b'e'), b'}', ..]) => {
+            Some((Change::Path(*m), name, length + 3))
+        }
+        _ => None,
+    }
 }
 
 /// A `$` form, read up to its end.
@@ -96,15 +123,12 @@ struct Short<'a> {
     form: Form,
     name: &'a str,
     sub: Option<&'a str>,
-    change: Change,
     len: usize,
 }
 
 /// What a word gets from a parameter.
 pub(super) enum Read<'a> {
     Text(&'a [u8]),
-    /// A text that is not the parameter's own.
-    Made(Vec<u8>),
     Count(usize),
     /// An array of which every element is a word of its own.
     Words(&'a [Vec<u8>]),
@@ -121,11 +145,6 @@ impl<'a> Short<'a> {
     fn parse(tail: &'a str) -> Option<Self> {
         let braced = tail.starts_with('{');
         let mut at = usize::from(braced);
-        let mut change = Change::None;
-        if braced && tail[at..].starts_with("(qq)") {
-            change = Change::Quotes;
-            at += 4;
-        }
         let form = match tail.as_bytes().get(at)? {
             b'+' => Form::Exists,
             b'#' => Form::Length,
@@ -151,28 +170,15 @@ impl<'a> Short<'a> {
         }
         match (braced, tail.as_bytes().get(end)) {
             (true, Some(b'}')) => end += 1,
-            // One modifier that takes a part of a path, and nothing behind it.
-            (true, Some(b':')) if change == Change::None => match tail.as_bytes().get(end + 1..) {
-                Some([m @ (b't' | b'h' | b'r' | b'e'), b'}', ..]) => {
-                    change = Change::Path(*m);
-                    end += 3;
-                }
-                _ => return None,
-            },
             (true, _) => return None,
             // A modifier, or a letter that ASCII lacks.
             (false, Some(b':' | 0x80..)) => return None,
             (false, _) => {}
         }
-        // Only a whole value is changed.
-        if change != Change::None && (form != Form::Value || sub.is_some()) {
-            return None;
-        }
         Some(Self {
             form,
             name,
             sub,
-            change,
             len: end,
         })
     }
@@ -225,11 +231,31 @@ impl Shell<'_> {
         usize::try_from(n).ok().filter(|&n| n < len)
     }
 
-    /// A part of a path, or the value between single quotes. The value is
-    /// one text, so nothing is done word by word.
-    fn changed(&self, text: &[u8], change: Change) -> Option<Vec<u8>> {
+    /// Put a part of a path, or the value between single quotes, behind
+    /// `into`, if the `$` form at the start of `tail` asks for that of a
+    /// scalar of the script's own or of a positional parameter, and say how
+    /// long the form is. The value is one text, so nothing is done word by
+    /// word. This stands apart from `read_own`, which most words go through.
+    #[inline(never)]
+    pub(super) fn read_changed(
+        &self,
+        tail: &str,
+        quoted: bool,
+        into: &mut Vec<u8>,
+    ) -> Option<usize> {
+        let (change, name, length) = changed_form(tail)?;
+        if self.options.contains_id(opt!("ksharrays"))
+            || !quoted && self.options.contains_id(opt!("shwordsplit"))
+        {
+            return None;
+        }
+        let text = if name.as_bytes()[0].is_ascii_digit() {
+            let place = name.parse::<usize>().ok()?.checked_sub(1)?;
+            self.positional.get(place)?
+        } else {
+            self.own_text(name)?
+        };
         match change {
-            Change::None => None,
             Change::Path(m) => {
                 let mut value = text.to_vec();
                 #[cfg(windows)]
@@ -238,10 +264,11 @@ impl Shell<'_> {
                     .filter(|b| **b == b'\\')
                     .for_each(|b| *b = b'/');
                 glob::path_modifier(&mut value, m, 0, self).ok()?;
-                Some(value)
+                into.extend(value);
             }
-            Change::Quotes => Some(expansion::single_quoted(text)),
+            Change::Quotes => into.extend(expansion::single_quoted(text)),
         }
+        Some(length)
     }
 
     /// Read the `$` form at the start of `tail`, the text behind the dollar,
@@ -262,15 +289,6 @@ impl Shell<'_> {
             return None;
         }
         let read = |read| Some((read, short.len));
-        if short.change != Change::None {
-            let text = if short.name.as_bytes()[0].is_ascii_digit() {
-                let place = short.name.parse::<usize>().ok()?.checked_sub(1)?;
-                self.positional.get(place)?
-            } else {
-                self.own_text(short.name)?
-            };
-            return read(Read::Made(self.changed(text, short.change)?));
-        }
         if short.name.as_bytes()[0].is_ascii_digit() {
             let place = short.name.parse::<usize>().ok()?.checked_sub(1)?;
             return read(Read::Text(self.positional.get(place)?));

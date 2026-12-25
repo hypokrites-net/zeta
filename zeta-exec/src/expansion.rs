@@ -2169,10 +2169,6 @@ impl Shell<'_> {
                         field.bytes.extend_from_slice(text);
                         field.keep |= quoted;
                     }
-                    own::Read::Made(text) => {
-                        field.bytes.extend(text);
-                        field.keep |= quoted;
-                    }
                     own::Read::Count(n) => {
                         field.bytes.extend(n.to_string().bytes());
                         field.keep |= quoted;
@@ -2197,6 +2193,18 @@ impl Shell<'_> {
                         }
                     }
                 }
+                continue;
+            }
+            // `${name:t}` and the like, and `${(qq)name}`: a part of the
+            // value or the value between quotes, made behind the word.
+            if c == '$'
+                && tail.starts_with('{')
+                && !glob_subst
+                && (quoted || mode != Mode::SplitOperand)
+                && let Some(length) = self.read_changed(tail, quoted, &mut field.bytes)
+            {
+                i += length;
+                field.keep |= quoted;
                 continue;
             }
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
