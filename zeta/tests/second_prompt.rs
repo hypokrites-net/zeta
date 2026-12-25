@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: 0BSD
+// SPDX-License-Identifier: BSD-3-Clause
 //! Unfinished lines on the standard input of an interactive shell without a
 //! terminal. Every expected answer was printed by zsh 5.9.3.
 use std::{

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: 0BSD
+// SPDX-License-Identifier: BSD-3-Clause
 //! What a widget reads, and the editor that `vared` starts, typed at a
 //! terminal. The expected text is zsh 5.9.3's: run the program of these tests
 //! with ZETA_ORACLE_ZSH naming a zsh to compare that one.
