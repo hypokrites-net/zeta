@@ -1348,6 +1348,42 @@ fn one_key_answers_the_question_of_correct() {
 }
 
 #[test]
+fn the_history_hook_gets_the_line_after_the_question_of_correct() {
+    session(&[], |terminal| {
+        terminal.line(
+            "setopt correct; SPROMPT='%R for %r? '; \
+             zshaddhistory() { print -r -- \"H<${(qqqq)1}>\" }; print u'':p",
+        )?;
+        terminal.until("u:p")?;
+        for (line, keys, hook) in [
+            ("prnit A", "y", r"print A\n"),
+            ("prnit B; prnit C", "yn", r"print B; prnit C\n"),
+            ("prnit D", "a", r"prnit D\n"),
+            // ^C gives what was read, and the history does not keep one word.
+            ("prnit E; prnit F", "y\x03", "print E; prnit"),
+            ("prnit G", "\x03", "prnit"),
+            // The history does not keep a line that comes back.
+            ("prnit I; prnit J", "ye", r"print I; prnit J\n"),
+        ] {
+            terminal.until("R> ")?;
+            terminal.line(line)?;
+            for key in keys.chars() {
+                let text = terminal.until("prnit for print? ")?;
+                assert!(!text.contains("H<"), "{line}: {text:?}");
+                terminal.key(&key.to_string())?;
+            }
+            terminal.until(&format!("H<$'{hook}'>"))?;
+        }
+        terminal.until("R> ")?;
+        terminal.key("\x15")?;
+        terminal.line("fc -ln 3")?;
+        terminal.until("print A\r\nprint B; prnit C\r\nprnit D\r\nprint E; prnit\r\n")?;
+        assert!(!terminal.until("R> ")?.contains("pr"));
+        Ok(())
+    });
+}
+
+#[test]
 fn the_question_of_correct_follows_its_parameters() {
     session(&[], |terminal| {
         terminal.line(

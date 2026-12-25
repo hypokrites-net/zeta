@@ -208,13 +208,12 @@ fn read_answer(fds: &Descriptors, question: &str) -> io::Result<Answer> {
     Ok(answer)
 }
 
-/// Put `new` in the place of the word `old` of a line, at `at` or else at the
-/// next place from `from` on. The value is where the line goes on.
-fn replace_word(line: &mut Vec<u8>, at: Option<usize>, from: usize, old: &str, new: &str) -> usize {
+/// Where the word `old` of a line stands: at `at`, or else at the next place
+/// from `from` on.
+fn place_of(line: &[u8], at: Option<usize>, from: usize, old: &str) -> Option<usize> {
     let part = |b: &u8| b.is_ascii_alphanumeric() || *b >= 0x80 || b"_-./".contains(b);
-    let (old, new) = (old.as_bytes(), new.as_bytes());
-    let place = at
-        .filter(|&at| line[at.min(line.len())..].starts_with(old))
+    let old = old.as_bytes();
+    at.filter(|&at| line[at.min(line.len())..].starts_with(old))
         .or_else(|| {
             // An alias is in the way. The word need not be in the line.
             (from..line.len()).find(|&at| {
@@ -222,12 +221,7 @@ fn replace_word(line: &mut Vec<u8>, at: Option<usize>, from: usize, old: &str, n
                     && !line[..at].last().is_some_and(part)
                     && !line.get(at + old.len()).is_some_and(part)
             })
-        });
-    let Some(place) = place else {
-        return from;
-    };
-    line.splice(place..place + old.len(), new.iter().copied());
-    place + new.len()
+        })
 }
 
 impl Shell<'_> {
@@ -440,17 +434,28 @@ impl Candidates {
                         let Some(new) = nearest(names, word, dvorak, ignored) else {
                             continue;
                         };
+                        let at = (word.as_ptr() as usize)
+                            .checked_sub(source.as_ptr() as usize)
+                            .and_then(|at| at.checked_add_signed(longer))
+                            .filter(|_| as_typed);
+                        let place = place_of(line, at, from, word);
                         match sh.ask_for_word(word, new, fds)? {
                             Answer::Correct => {
-                                let at = (word.as_ptr() as usize)
-                                    .checked_sub(source.as_ptr() as usize)
-                                    .and_then(|at| at.checked_add_signed(longer))
-                                    .filter(|_| as_typed);
-                                from = replace_word(line, at, from, word, new);
+                                if let Some(place) = place {
+                                    line.splice(place..place + word.len(), new.bytes());
+                                    from = place + new.len();
+                                }
                                 longer += new.len() as isize - word.len() as isize;
                                 *word = new;
                             }
                             Answer::Keep => {}
+                            Answer::Interrupt => {
+                                // No more of the line has been read.
+                                if let Some(place) = place {
+                                    line.truncate(place + word.len());
+                                }
+                                return Ok(Answer::Interrupt);
+                            }
                             answer => return Ok(answer),
                         }
                     }

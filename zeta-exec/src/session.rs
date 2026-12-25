@@ -1455,9 +1455,18 @@ impl Interactive {
                 if matches!(sh.jump.take(), Some(Jump::Exit | Jump::ExpansionExit)) {
                     return Ok(InputResult::Exit);
                 }
-                return Ok(InputResult::Complete);
+                let line = sh.stored_text(&line);
+                let origin = idle_line(&line, line.len());
+                sh.keep_input(&line, false, origin, &mut self.fds, &mut display)?;
+                return Ok(sh.pass_line(&self.fds));
             }
-            correction::Answer::Edit => return Ok(InputResult::Recall(line)),
+            correction::Answer::Edit => {
+                sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
+                return Ok(match sh.pass_line(&self.fds) {
+                    InputResult::Complete => InputResult::Recall(line),
+                    exit => exit,
+                });
+            }
             _ => {}
         }
         let line = sh.stored_text(&line);
