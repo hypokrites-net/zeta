@@ -85,6 +85,8 @@ read -q "?two? " >/dev/null 2>&1; print " 2=$REPLY"
 read -k "?three? " 2>/dev/null; print " 3=$REPLY"
 read -q "?four? " </dev/null 2>/dev/null; print " 4=$REPLY"
 read "?five? " 2>/dev/null; print " 5=$REPLY"
+print " 6=$(read "?six? " 2>&1; print -n $REPLY)"
+print " 7=$(read -q "?seven? " 2>&1)"
 "#;
     let shown = typed(
         home.path(),
@@ -99,10 +101,14 @@ read "?five? " 2>/dev/null; print " 5=$REPLY"
             ("four?", "y"),
             ("4=y", ""),
             ("five?", "word\r"),
-            ("5=word", ""),
+            // A subshell asks on its standard error, but for a key.
+            ("5=word", "more\r"),
+            ("6=six? more", ""),
+            ("seven?", "y"),
+            ("7=", ""),
         ],
     );
-    assert!(shown.contains("5=word"), "{shown}");
+    assert!(!shown.contains("7=seven"), "{shown}");
 }
 
 /// The dump as an older zeta or another set of functions left it.

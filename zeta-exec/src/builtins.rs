@@ -6790,10 +6790,10 @@ impl Shell<'_> {
         {
             // zsh asks on the terminal that the answer comes from (its
             // `shout`), so an error stream that leads elsewhere, as in
-            // `compinit 2>/dev/null`, does not hide the question.
-            let asked = terminal
-                .as_ref()
-                .or_else(|| own.filter(|_| interactive && at_terminal && !edits));
+            // `compinit 2>/dev/null`, does not hide the question. A subshell
+            // has that stream for keys only (entersubsh).
+            let shell = interactive && at_terminal && !edits && self.subshell_level == 0;
+            let asked = terminal.as_ref().or_else(|| own.filter(|_| shell));
             if !asked.is_some_and(|input| platform::ask_on_terminal(input, prompt)) {
                 platform::file(fds, 2)?.write_all(prompt)?;
             }
